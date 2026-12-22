@@ -46,6 +46,8 @@ const EXCLUDED_DLL_PREFIXES: &[&str] = &[
     "webview2",
     "for_launcher",
     "for_replacer",
+    "srchromium",
+    "discord_game_sdk",
     "dbghelp",
     "fmod",
     "bass",
@@ -438,6 +440,8 @@ mod tests {
             "WebView2Loader.dll",
             "for_launcher.dll",
             "for_replacer.dll",
+            "srchromium.dll",
+            "discord_game_sdk.dll",
             "fmod.dll",
         ] {
             fs::write(dir.join(name), &pe32).unwrap();

@@ -1,4 +1,5 @@
 use std::ffi::{c_char, c_void, CString};
+use std::io::Write;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 
@@ -8,6 +9,8 @@ use crate::{
     build_command_line, extract_parent_dir, validate_spec, InjectionSpec, InjectorError,
     INJECT_THREAD_TIMEOUT_MS, MUTEX_LAUNCHER, MUTEX_READY,
 };
+
+const EXIT_GRACE_MS: Dword = 500;
 
 type Handle = *mut c_void;
 type Hmodule = *mut c_void;
@@ -139,6 +142,10 @@ extern "system" {
     fn TerminateProcess(h_process: Handle, u_exit_code: Dword) -> Bool;
 
     fn CloseHandle(h_object: Handle) -> Bool;
+
+    fn Sleep(dw_milliseconds: Dword);
+
+    fn ExitProcess(u_exit_code: Dword) -> !;
 
     fn GetLastError() -> Dword;
 }
@@ -474,14 +481,29 @@ pub fn inject_and_launch(spec: &InjectionSpec) -> Result<String, InjectorError> 
     if code_ok == 0 {
         return Err(last_error("GetExitCodeProcess"));
     }
-    if exit_code != 0 {
-        return Err(InjectorError::ChildExitedNonZero(exit_code));
+
+    // Release mutexes and process handles before graceful short wait + ExitProcess,
+    // preventing lingering guard threads from hanging game Exit.
+    drop(suspended);
+    drop(_ready_mutex);
+    drop(_launcher_mutex);
+
+    if exit_code == 0 {
+        println!(
+            "injected {} dll(s) and exited cleanly: {client_full}",
+            dlls_full.len()
+        );
+        let _ = std::io::stdout().flush();
+    } else {
+        eprintln!("Error: client process exited with non-zero status: {exit_code}");
+        let _ = std::io::stderr().flush();
     }
 
-    Ok(format!(
-        "injected {} dll(s) and exited cleanly: {client_full}",
-        dlls_full.len()
-    ))
+    // SAFETY: Handles are released and stdio flushed; ExitProcess terminates lingering guard threads cleanly.
+    unsafe {
+        Sleep(EXIT_GRACE_MS);
+        ExitProcess(exit_code);
+    }
 }
 
 #[cfg(test)]

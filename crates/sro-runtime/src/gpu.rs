@@ -12,6 +12,7 @@ pub const VENDOR_ID_INTEL: u32 = 0x8086;
 const DRM_SYSFS_DIR: &str = "/sys/class/drm";
 const KERNEL_OSRELEASE_PATH: &str = "/proc/sys/kernel/osrelease";
 const PROC_LIMITS_PATH: &str = "/proc/self/limits";
+const NTSYNC_DEVICE_PATH: &str = "/dev/ntsync";
 const MIN_ESYNC_NOFILE_LIMIT: u64 = 524_288;
 
 /// Known GPU vendor identifiers relevant to DXVK/Vulkan tuning.
@@ -132,9 +133,10 @@ impl GpuDevice {
     }
 }
 
-/// Wine synchronization backend selected from host kernel and `RLIMIT_NOFILE`.
+/// Wine synchronization backend selected from `/dev/ntsync`, host kernel, and `RLIMIT_NOFILE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WineSyncMode {
+    Ntsync,
     Fsync,
     Esync,
     Disabled,
@@ -143,6 +145,7 @@ pub enum WineSyncMode {
 impl WineSyncMode {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Ntsync => "ntsync",
             Self::Fsync => "fsync",
             Self::Esync => "esync",
             Self::Disabled => "disabled",
@@ -520,6 +523,17 @@ pub fn build_gpu_env(report: &GpuReport, existing_env: &BTreeMap<String, String>
     let mut env = BTreeMap::new();
 
     match report.sync_mode {
+        WineSyncMode::Ntsync => {
+            if !existing_env.contains_key("WINENTSYNC") {
+                env.insert("WINENTSYNC".to_string(), "1".to_string());
+            }
+            if !existing_env.contains_key("WINEFSYNC") {
+                env.insert("WINEFSYNC".to_string(), "0".to_string());
+            }
+            if !existing_env.contains_key("WINEESYNC") {
+                env.insert("WINEESYNC".to_string(), "0".to_string());
+            }
+        }
         WineSyncMode::Fsync => {
             if !existing_env.contains_key("WINEFSYNC") {
                 env.insert("WINEFSYNC".to_string(), "1".to_string());
@@ -546,18 +560,27 @@ pub fn build_gpu_env(report: &GpuReport, existing_env: &BTreeMap<String, String>
         }
     }
 
+    if is_x11_session(existing_env) && !existing_env.contains_key("EGL_PLATFORM") {
+        env.insert("EGL_PLATFORM".to_string(), "x11".to_string());
+    } else if let Some(user_egl) = existing_env.get("EGL_PLATFORM") {
+        env.insert("EGL_PLATFORM".to_string(), user_egl.clone());
+    }
+
+    if !existing_env.contains_key("VK_LOADER_LAYERS_DISABLE") {
+        env.insert(
+            "VK_LOADER_LAYERS_DISABLE".to_string(),
+            "~all~".to_string(),
+        );
+    } else if let Some(user_vk_layers) = existing_env.get("VK_LOADER_LAYERS_DISABLE") {
+        env.insert(
+            "VK_LOADER_LAYERS_DISABLE".to_string(),
+            user_vk_layers.clone(),
+        );
+    }
+
     let Some(selected) = &report.selected else {
         return env;
     };
-
-    // Only emit DXVK_FILTER_DEVICE_NAME when Vulkan reported the exact physical device name.
-    if let Some(vk_name) = &selected.vulkan_device_name {
-        if (report.is_hybrid || report.devices.len() > 1)
-            && !existing_env.contains_key("DXVK_FILTER_DEVICE_NAME")
-        {
-            env.insert("DXVK_FILTER_DEVICE_NAME".to_string(), vk_name.clone());
-        }
-    }
 
     if report.is_hybrid && selected.device_type == GpuDeviceType::Discrete {
         if selected.is_nvidia_proprietary() {
@@ -603,6 +626,8 @@ pub fn build_gpu_env(report: &GpuReport, existing_env: &BTreeMap<String, String>
         "__GL_SHADER_DISK_CACHE_SKIP_CLEANUP",
         "MESA_SHADER_CACHE_MAX_SIZE",
         "DXVK_FILTER_DEVICE_NAME",
+        "EGL_PLATFORM",
+        "VK_LOADER_LAYERS_DISABLE",
     ] {
         if let Some(user_val) = existing_env.get(key) {
             env.insert(key.to_string(), user_val.clone());
@@ -612,22 +637,52 @@ pub fn build_gpu_env(report: &GpuReport, existing_env: &BTreeMap<String, String>
     env
 }
 
-/// Detects `WINEFSYNC=1` (kernel >= 5.16 `futex_waitv`) or falls back to `WINEESYNC=1`.
+/// Returns `true` when running inside an X11 desktop session (non-empty `DISPLAY`, not Wayland).
+pub fn is_x11_session(env: &BTreeMap<String, String>) -> bool {
+    let has_display = env.get("DISPLAY").is_some_and(|v| !v.trim().is_empty());
+    let is_wayland_type = env
+        .get("XDG_SESSION_TYPE")
+        .is_some_and(|v| v.eq_ignore_ascii_case("wayland"));
+    let has_wayland_display = env
+        .get("WAYLAND_DISPLAY")
+        .is_some_and(|v| !v.trim().is_empty());
+    has_display && !is_wayland_type && !has_wayland_display
+}
+
+/// Detects `WINENTSYNC=1` (`/dev/ntsync`), then `WINEFSYNC=1` (kernel >= 5.16), or `WINEESYNC=1`.
 pub fn detect_wine_sync_mode() -> WineSyncMode {
+    let ntsync_available = Path::new(NTSYNC_DEVICE_PATH).exists();
     let osrelease = fs::read_to_string(KERNEL_OSRELEASE_PATH).unwrap_or_default();
     let limits = fs::read_to_string(PROC_LIMITS_PATH).unwrap_or_default();
-    let mode = choose_wine_sync_mode(&osrelease, parse_nofile_soft_limit(&limits));
+    let mode = choose_wine_sync_mode_with_ntsync(
+        ntsync_available,
+        &osrelease,
+        parse_nofile_soft_limit(&limits),
+    );
     if mode == WineSyncMode::Disabled {
         warn!(
             kernel = osrelease.trim(),
-            "neither fsync (kernel >= 5.16) nor esync (RLIMIT_NOFILE >= 524288) is available"
+            "neither ntsync (/dev/ntsync), fsync (kernel >= 5.16), nor esync (RLIMIT_NOFILE >= 524288) is available"
         );
     }
     mode
 }
 
-/// Pure sync-mode decision helper for deterministic testing.
+/// Pure sync-mode decision helper for deterministic testing (without `/dev/ntsync`).
 pub fn choose_wine_sync_mode(osrelease: &str, nofile_soft_limit: Option<u64>) -> WineSyncMode {
+    choose_wine_sync_mode_with_ntsync(false, osrelease, nofile_soft_limit)
+}
+
+/// Pure sync-mode decision helper prioritizing `/dev/ntsync` over Fsync and Esync.
+pub fn choose_wine_sync_mode_with_ntsync(
+    ntsync_available: bool,
+    osrelease: &str,
+    nofile_soft_limit: Option<u64>,
+) -> WineSyncMode {
+    if ntsync_available {
+        return WineSyncMode::Ntsync;
+    }
+
     if let Some((major, minor)) = parse_kernel_version(osrelease) {
         if (major, minor) >= (5, 16) {
             return WineSyncMode::Fsync;
@@ -845,9 +900,9 @@ GPU1:
         assert_eq!(report.selected.as_ref().unwrap().vendor, GpuVendor::Nvidia);
 
         let env = build_gpu_env(&report, &BTreeMap::new());
-        assert_eq!(
-            env.get("DXVK_FILTER_DEVICE_NAME").map(String::as_str),
-            Some("NVIDIA GeForce GTX 1650")
+        assert!(
+            !env.contains_key("DXVK_FILTER_DEVICE_NAME"),
+            "DXVK_FILTER_DEVICE_NAME must not be auto-set (winevulkan device names can differ)"
         );
         assert_eq!(env.get("PROTON_ENABLE_NVAPI").map(String::as_str), Some("1"));
         assert_eq!(
@@ -860,6 +915,21 @@ GPU1:
         );
         assert_eq!(env.get("WINEFSYNC").map(String::as_str), Some("1"));
         assert_eq!(env.get("WINEESYNC").map(String::as_str), Some("0"));
+        assert_eq!(
+            env.get("VK_LOADER_LAYERS_DISABLE").map(String::as_str),
+            Some("~all~")
+        );
+
+        let mut user_env = BTreeMap::new();
+        user_env.insert(
+            "DXVK_FILTER_DEVICE_NAME".to_string(),
+            "NVIDIA-G0".to_string(),
+        );
+        let env_override = build_gpu_env(&report, &user_env);
+        assert_eq!(
+            env_override.get("DXVK_FILTER_DEVICE_NAME").map(String::as_str),
+            Some("NVIDIA-G0")
+        );
     }
 
     #[test]
@@ -942,6 +1012,10 @@ GPU1:
     #[test]
     fn chooses_wine_sync_mode_across_kernel_and_nofile_matrix() {
         assert_eq!(
+            choose_wine_sync_mode_with_ntsync(true, "6.14.0-generic", Some(1024)),
+            WineSyncMode::Ntsync
+        );
+        assert_eq!(
             choose_wine_sync_mode("7.0.0-44-generic", Some(1024)),
             WineSyncMode::Fsync
         );
@@ -959,5 +1033,51 @@ GPU1:
         );
         let sample_limits = "Limit                     Soft Limit           Hard Limit           Units\nMax open files            1048576              1048576              files\n";
         assert_eq!(parse_nofile_soft_limit(sample_limits), Some(1_048_576));
+
+        let ntsync_report = GpuReport {
+            devices: Vec::new(),
+            selected: None,
+            is_hybrid: false,
+            sync_mode: WineSyncMode::Ntsync,
+            vulkaninfo_available: false,
+        };
+        let env = build_gpu_env(&ntsync_report, &BTreeMap::new());
+        assert_eq!(env.get("WINENTSYNC").map(String::as_str), Some("1"));
+        assert_eq!(env.get("WINEFSYNC").map(String::as_str), Some("0"));
+        assert_eq!(env.get("WINEESYNC").map(String::as_str), Some("0"));
+    }
+
+    #[test]
+    fn sets_egl_platform_x11_only_on_x11_sessions_and_preserves_override() {
+        let report = GpuReport {
+            devices: Vec::new(),
+            selected: None,
+            is_hybrid: false,
+            sync_mode: WineSyncMode::Fsync,
+            vulkaninfo_available: false,
+        };
+
+        let mut x11_env = BTreeMap::new();
+        x11_env.insert("DISPLAY".to_string(), ":0".to_string());
+        x11_env.insert("XDG_SESSION_TYPE".to_string(), "x11".to_string());
+        assert_eq!(
+            build_gpu_env(&report, &x11_env)
+                .get("EGL_PLATFORM")
+                .map(String::as_str),
+            Some("x11")
+        );
+
+        let mut wayland_env = BTreeMap::new();
+        wayland_env.insert("DISPLAY".to_string(), ":0".to_string());
+        wayland_env.insert("WAYLAND_DISPLAY".to_string(), "wayland-0".to_string());
+        assert!(!build_gpu_env(&report, &wayland_env).contains_key("EGL_PLATFORM"));
+
+        x11_env.insert("EGL_PLATFORM".to_string(), "surfaceless".to_string());
+        assert_eq!(
+            build_gpu_env(&report, &x11_env)
+                .get("EGL_PLATFORM")
+                .map(String::as_str),
+            Some("surfaceless")
+        );
     }
 }

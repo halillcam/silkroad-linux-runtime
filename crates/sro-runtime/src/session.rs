@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -10,7 +11,7 @@ use tracing::{info, warn};
 
 use crate::dxvk::DxvkConfig;
 use crate::gpu::WineSyncMode;
-use crate::prefix::resolve_binary;
+use crate::prefix::{resolve_binary, wait_child_with_timeout};
 use crate::RuntimeError;
 
 pub const SESSIONS_SUBDIR: &str = "sessions";
@@ -18,6 +19,8 @@ pub const SESSION_SCHEMA_VERSION: &str = "1";
 pub const CLIENTLESS_FRAME_RATE: &str = "15";
 pub const MULTICLIENT_FRAME_RATE: &str = "30";
 pub const DEFAULT_VIRTUAL_DESKTOP: &str = "640x480";
+pub const WINESERVER_GRACEFUL_WAIT_TIMEOUT: Duration = Duration::from_millis(500);
+pub const WINESERVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 const LOCK_FILE_NAME: &str = ".sessions.lock";
 const LOCK_RETRY_ATTEMPTS: usize = 50;
@@ -37,6 +40,7 @@ pub struct SessionRecord {
     pub wineserver: Option<PathBuf>,
     pub wine_bin: Option<PathBuf>,
     pub sync_mode: WineSyncMode,
+    pub winentsync: bool,
     pub winefsync: bool,
     pub wineesync: bool,
     pub clientless: bool,
@@ -183,6 +187,7 @@ pub fn render_session_record(record: &SessionRecord) -> String {
         format!("target_dir={}", record.target_dir.to_string_lossy()),
         format!("wineprefix={}", record.wineprefix.to_string_lossy()),
         format!("sync_mode={}", record.sync_mode.as_str()),
+        format!("winentsync={}", if record.winentsync { "1" } else { "0" }),
         format!("winefsync={}", if record.winefsync { "1" } else { "0" }),
         format!("wineesync={}", if record.wineesync { "1" } else { "0" }),
         format!(
@@ -242,11 +247,13 @@ pub fn parse_session_record(content: &str) -> Option<SessionRecord> {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
     let sync_mode = match *fields.get("sync_mode")? {
+        "ntsync" => WineSyncMode::Ntsync,
         "fsync" => WineSyncMode::Fsync,
         "esync" => WineSyncMode::Esync,
         "disabled" => WineSyncMode::Disabled,
         _ => return None,
     };
+    let winentsync = matches!(fields.get("winentsync").copied(), Some("1" | "true"));
     let winefsync = matches!(fields.get("winefsync").copied(), Some("1" | "true"));
     let wineesync = matches!(fields.get("wineesync").copied(), Some("1" | "true"));
     let clientless = matches!(fields.get("clientless").copied(), Some("1" | "true"));
@@ -267,6 +274,7 @@ pub fn parse_session_record(content: &str) -> Option<SessionRecord> {
         wineserver,
         wine_bin,
         sync_mode,
+        winentsync,
         winefsync,
         wineesync,
         clientless,
@@ -562,6 +570,11 @@ pub fn apply_session_and_resource_env(
             );
         }
         // Keep exact sync backend across every client/bot attached to the same wineserver.
+        if session.winentsync {
+            env.insert("WINENTSYNC".to_string(), "1".to_string());
+        } else {
+            env.remove("WINENTSYNC");
+        }
         env.insert(
             "WINEFSYNC".to_string(),
             if session.winefsync { "1" } else { "0" }.to_string(),
@@ -613,6 +626,97 @@ pub fn apply_session_and_resource_env(
     }
 }
 
+/// Returns `true` if any active session in `sessions_dir` still uses `wineprefix`.
+pub fn has_active_sessions_for_prefix(sessions_dir: &Path, wineprefix: &Path) -> bool {
+    let snap = load_and_prune_sessions(sessions_dir).unwrap_or_else(|_| inspect_sessions(sessions_dir));
+    let target = normalize_dir_for_match(wineprefix);
+    snap.active
+        .iter()
+        .any(|rec| normalize_dir_for_match(&rec.wineprefix) == target)
+}
+
+/// Gracefully waits for `wineserver` (`wineserver -w`, 500ms) so DXVK/X11 windows unmap cleanly
+/// without leaving a white screen, then escalates to `wineserver -k` (2s timeout) if lingering
+/// guard threads keep the server alive. Never interrupts a prefix shared with another active session.
+pub fn shutdown_wineserver_if_last_session(
+    sessions_dir: &Path,
+    wineprefix: &Path,
+    wineserver: Option<&Path>,
+    env: &BTreeMap<String, String>,
+) -> bool {
+    if has_active_sessions_for_prefix(sessions_dir, wineprefix) {
+        info!(
+            wineprefix = %wineprefix.display(),
+            "other active sessions still share prefix; keeping wineserver alive"
+        );
+        return false;
+    }
+
+    let Some(ws_bin) = wineserver else {
+        return false;
+    };
+
+    // Stage 1: brief graceful wait so X11 window teardown and swapchain release complete cleanly.
+    if let Ok(child) = build_wineserver_cmd(ws_bin, "-w", wineprefix, env).spawn() {
+        if let Ok(Some(status)) = wait_child_with_timeout(child, WINESERVER_GRACEFUL_WAIT_TIMEOUT) {
+            if status.success() {
+                info!(
+                    wineserver = %ws_bin.display(),
+                    wineprefix = %wineprefix.display(),
+                    "wineserver exited gracefully"
+                );
+                return true;
+            }
+        }
+    }
+
+    // Stage 2: force-terminate lingering wineserver/guard threads so Exit never hangs.
+    info!(
+        wineserver = %ws_bin.display(),
+        wineprefix = %wineprefix.display(),
+        timeout_secs = WINESERVER_SHUTDOWN_TIMEOUT.as_secs(),
+        "wineserver still active after graceful window; running wineserver -k"
+    );
+
+    match build_wineserver_cmd(ws_bin, "-k", wineprefix, env).spawn() {
+        Ok(child) => {
+            if let Ok(None) = wait_child_with_timeout(child, WINESERVER_SHUTDOWN_TIMEOUT) {
+                warn!(
+                    wineserver = %ws_bin.display(),
+                    "wineserver -k exceeded 2s timeout and was terminated"
+                );
+            }
+            true
+        }
+        Err(err) => {
+            warn!(
+                wineserver = %ws_bin.display(),
+                error = %err,
+                "failed to spawn wineserver -k"
+            );
+            false
+        }
+    }
+}
+
+fn build_wineserver_cmd(
+    ws_bin: &Path,
+    flag: &str,
+    wineprefix: &Path,
+    env: &BTreeMap<String, String>,
+) -> Command {
+    let mut cmd = Command::new(ws_bin);
+    cmd.arg(flag)
+        .env("WINEPREFIX", wineprefix)
+        .env("WINEDEBUG", "-all");
+    for key in ["WINENTSYNC", "WINEFSYNC", "WINEESYNC"] {
+        if let Some(val) = env.get(key) {
+            cmd.env(key, val);
+        }
+    }
+    cmd
+}
+
 /// Validates and normalizes a virtual desktop resolution string such as `640x480`.
 pub fn normalize_virtual_desktop(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
@@ -653,6 +757,7 @@ mod tests {
             wineserver: Some(PathBuf::from("/usr/bin/wineserver")),
             wine_bin: Some(PathBuf::from("/usr/bin/wine")),
             sync_mode: WineSyncMode::Esync,
+            winentsync: false,
             winefsync: false,
             wineesync: true,
             clientless: false,
@@ -799,5 +904,89 @@ mod tests {
         assert_eq!(normalize_virtual_desktop("800X600").as_deref(), Some("800x600"));
         assert_eq!(normalize_virtual_desktop("100x100"), None);
         assert_eq!(normalize_virtual_desktop("bad"), None);
+    }
+
+    #[test]
+    fn shuts_down_wineserver_only_when_no_other_session_uses_prefix() {
+        let dir = create_temp_dir("wineserver_shutdown");
+        let sessions_dir = dir.join("sessions");
+        let prefix = dir.join("prefix");
+        let marker = dir.join("killed.txt");
+        let fake_ws = dir.join("fake-wineserver.sh");
+        fs::create_dir_all(&prefix).unwrap();
+        // Fake wineserver that hangs on -w (simulating stuck guard threads) and records -k.
+        fs::write(
+            &fake_ws,
+            format!(
+                "#!/bin/sh\necho \"$1|$WINEPREFIX\" >> \"{}\"\nif [ \"$1\" = \"-w\" ]; then sleep 5; fi\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&fake_ws).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&fake_ws, perms).unwrap();
+        }
+
+        // With another active session on the same prefix, wineserver must stay alive.
+        let mut active = sample_record(
+            std::process::id(),
+            TargetKind::SilkroadBot,
+            "golden-1",
+            "/games/Golden",
+        );
+        active.wineprefix = prefix.clone();
+        let mut guard = register_session(&sessions_dir, &active).unwrap();
+
+        let env = BTreeMap::new();
+        assert!(!shutdown_wineserver_if_last_session(
+            &sessions_dir,
+            &prefix,
+            Some(&fake_ws),
+            &env,
+        ));
+        assert!(!marker.exists());
+
+        // Once that session ends, graceful -w times out and escalates to -k cleanly.
+        guard.cleanup();
+        assert!(shutdown_wineserver_if_last_session(
+            &sessions_dir,
+            &prefix,
+            Some(&fake_ws),
+            &env,
+        ));
+        let recorded = fs::read_to_string(&marker).unwrap();
+        assert!(recorded.contains("-w|"));
+        assert!(recorded.contains("-k|"));
+        assert!(recorded.contains(&prefix.to_string_lossy().into_owned()));
+
+        // When -w exits cleanly within grace window, -k is not invoked.
+        let fast_marker = dir.join("fast.txt");
+        let fast_ws = dir.join("fast-wineserver.sh");
+        fs::write(
+            &fast_ws,
+            format!("#!/bin/sh\necho \"$1\" >> \"{}\"\n", fast_marker.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&fast_ws).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&fast_ws, perms).unwrap();
+        }
+        assert!(shutdown_wineserver_if_last_session(
+            &sessions_dir,
+            &prefix,
+            Some(&fast_ws),
+            &env,
+        ));
+        let fast_log = fs::read_to_string(&fast_marker).unwrap();
+        assert_eq!(fast_log.trim(), "-w");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

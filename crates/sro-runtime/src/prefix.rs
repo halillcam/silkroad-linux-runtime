@@ -32,6 +32,17 @@ const IMMUTABLE_DRIVE_C_DIRS: &[&str] = &[
 ];
 const HARDLINKED_WINDOWS_DIRS: &[&str] = &["windows/system32", "windows/syswow64"];
 const REGISTRY_FILES: &[&str] = &["system.reg", "user.reg", "userdef.reg", ".update-timestamp"];
+const REMOVED_DLL_OVERRIDES: &[&str] = &["srchromium"];
+const TARGET_FONT_FILES: &[&str] = &[
+    "LiberationSans-Regular.ttf",
+    "LiberationSans-Bold.ttf",
+    "DejaVuSans.ttf",
+    "DejaVuSans-Bold.ttf",
+    "NotoSans-Regular.ttf",
+    "NotoSans-Bold.ttf",
+    "tahoma.ttf",
+    "tahomabd.ttf",
+];
 
 /// Resolved shared-base and per-server prefix paths under XDG data home.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,13 +184,14 @@ fn resolve_target_dir(target: &Path) -> PathBuf {
     }
 }
 
-/// Ensures the shared `base-prefix`, lightweight isolated server prefix, `dxvk.conf`, and DLL overrides exist.
+/// Ensures the shared `base-prefix`, isolated server prefix, fonts, `dxvk.conf`, and registry rules exist.
 pub fn prepare_prefixes(
     layout: &PrefixLayout,
     dxvk_config: &DxvkConfig,
     env: &BTreeMap<String, String>,
     wine_bin: Option<&Path>,
     allow_wine_tools: bool,
+    borderless: bool,
 ) -> Result<PrefixPrepReport, RuntimeError> {
     let home_dir = env.get("HOME").map(PathBuf::from);
     let dxvk_bundle = discover_dxvk_bundle(env, home_dir.as_deref());
@@ -242,13 +254,42 @@ pub fn prepare_prefixes(
         write_base_meta(&layout.base_prefix, &meta)?;
     }
 
+    let base_fonts_dir = layout.base_prefix.join("drive_c/windows/Fonts");
+    let _ = provision_system_fonts(&base_fonts_dir, env, wine_bin);
+    let base_system_reg = layout.base_prefix.join("system.reg");
+    if base_system_reg.is_file() {
+        let _ = apply_turkish_codepage_to_system_reg(&base_system_reg);
+    }
+
     let server_prefix_created =
         ensure_server_prefix_from_base(&layout.base_prefix, &layout.server_prefix)?;
+    let server_fonts_dir = layout.server_prefix.join("drive_c/windows/Fonts");
+    if server_fonts_dir.is_dir() && !is_symlink(&server_fonts_dir) {
+        let _ = provision_system_fonts(&server_fonts_dir, env, wine_bin);
+    }
     fs::create_dir_all(&layout.dxvk_cache_dir)?;
 
     let dxvk_conf_updated = dxvk_config.write_to(&layout.dxvk_conf_path)?;
-    let registry_overrides_updated =
-        apply_dll_overrides_to_user_reg(&layout.server_prefix.join("user.reg"), DEFAULT_DLL_OVERRIDES)?;
+    let user_reg_path = layout.server_prefix.join("user.reg");
+    let dll_overrides_updated =
+        apply_dll_overrides_to_user_reg(&user_reg_path, DEFAULT_DLL_OVERRIDES)?;
+    let x11_driver_updated = apply_x11_driver_safety_to_user_reg(&user_reg_path, borderless)?;
+    let cpu_model = read_host_cpu_model_name();
+    let system_reg_path = layout.server_prefix.join("system.reg");
+    let hw_identity_updated = apply_hardware_identity_to_system_reg(&system_reg_path, &cpu_model)?;
+    let codepage_updated = apply_turkish_codepage_to_system_reg(&system_reg_path)?;
+    let effective_fonts_dir = if server_fonts_dir.exists() {
+        &server_fonts_dir
+    } else {
+        &base_fonts_dir
+    };
+    let font_subs_updated =
+        apply_font_substitutes_to_system_reg(&system_reg_path, effective_fonts_dir)?;
+    let registry_overrides_updated = dll_overrides_updated
+        || x11_driver_updated
+        || hw_identity_updated
+        || codepage_updated
+        || font_subs_updated;
 
     Ok(PrefixPrepReport {
         base_prefix_initialized: base_initialized,
@@ -495,6 +536,489 @@ fn is_symlink(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Reads the first `model name` entry from `/proc/cpuinfo` for `system.reg` hardware normalization.
+pub fn read_host_cpu_model_name() -> String {
+    fs::read_to_string("/proc/cpuinfo")
+        .ok()
+        .and_then(|text| parse_cpuinfo_model_name(&text))
+        .unwrap_or_else(|| "Intel(R) Core(TM) Processor".to_string())
+}
+
+/// Parses the CPU `model name` field from Linux `/proc/cpuinfo` text.
+pub fn parse_cpuinfo_model_name(cpuinfo: &str) -> Option<String> {
+    for line in cpuinfo.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case("model name") {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Idempotently writes Proton-style Windows hardware identity keys into a server prefix `system.reg`.
+pub fn apply_hardware_identity_to_system_reg(
+    system_reg_path: &Path,
+    cpu_model: &str,
+) -> Result<bool, RuntimeError> {
+    if let Some(parent) = system_reg_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let original = fs::read_to_string(system_reg_path)
+        .unwrap_or_else(|_| "WINE REGISTRY Version 2\n;; Managed by sro-runtime\n\n".to_string());
+    let step1 = upsert_registry_section_values(
+        &original,
+        "[HARDWARE\\\\DESCRIPTION\\\\System]",
+        &[
+            ("Identifier", "AT/AT COMPATIBLE"),
+            ("SystemBiosVersion", "ALASKA - 1072009"),
+            ("VideoBiosVersion", "NVIDIA"),
+        ],
+    );
+    let updated = upsert_registry_section_values(
+        &step1,
+        "[HARDWARE\\\\DESCRIPTION\\\\System\\\\CentralProcessor\\\\0]",
+        &[("ProcessorNameString", cpu_model)],
+    );
+
+    if updated == original && system_reg_path.exists() {
+        return Ok(false);
+    }
+
+    fs::write(system_reg_path, updated)?;
+    Ok(true)
+}
+
+/// Inserts or updates string values in a Wine `.reg` section (matched case-insensitively),
+/// overwriting matching keys while preserving all unrelated keys and sections.
+pub fn upsert_registry_section_values(
+    content: &str,
+    section_header: &str,
+    entries: &[(&str, &str)],
+) -> String {
+    let header_lower = section_header.to_ascii_lowercase();
+    let lines: Vec<&str> = content.lines().collect();
+    let section_start = lines.iter().position(|line| {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        lower == header_lower
+            || lower
+                .strip_prefix(&header_lower)
+                .is_some_and(|rest| rest.starts_with(' '))
+    });
+
+    let Some(start_idx) = section_start else {
+        let mut out = content.to_string();
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        if !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+        out.push_str(section_header);
+        out.push_str(" 0\n");
+        for (key, val) in entries {
+            out.push_str(&format!("\"{key}\"=\"{}\"\n", escape_reg_string(val)));
+        }
+        return out;
+    };
+
+    let end_idx = lines[start_idx + 1..]
+        .iter()
+        .position(|line| line.trim().starts_with('['))
+        .map(|rel| start_idx + 1 + rel)
+        .unwrap_or(lines.len());
+
+    let mut out_lines: Vec<String> = lines[..=start_idx].iter().map(|s| (*s).to_string()).collect();
+    let mut existing_keys: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut extra_lines = Vec::new();
+
+    for line in &lines[start_idx + 1..end_idx] {
+        let trimmed = line.trim();
+        if let Some((raw_key, raw_val)) = trimmed.split_once('=') {
+            if let Some(key) = raw_key.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                existing_keys.insert(
+                    key.to_ascii_lowercase(),
+                    (key.to_string(), raw_val.to_string()),
+                );
+                continue;
+            }
+        }
+        if !trimmed.is_empty() {
+            extra_lines.push((*line).to_string());
+        }
+    }
+
+    for (key, val) in entries {
+        existing_keys.insert(
+            key.to_ascii_lowercase(),
+            ((*key).to_string(), format!("\"{}\"", escape_reg_string(val))),
+        );
+    }
+
+    for line in extra_lines {
+        out_lines.push(line);
+    }
+    for (_, (orig_key, val)) in existing_keys {
+        out_lines.push(format!("\"{orig_key}\"={val}"));
+    }
+    if end_idx < lines.len() {
+        out_lines.push(String::new());
+        out_lines.extend(lines[end_idx..].iter().map(|s| (*s).to_string()));
+    }
+
+    let mut out = out_lines.join("\n");
+    out.push('\n');
+    out
+}
+
+fn escape_reg_string(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Reads the configured resolution (`width x height`) from Silkroad's binary `silkcfg.dat`.
+pub fn read_silkcfg_resolution(target_dir: &Path) -> Option<(u32, u32)> {
+    let entries = fs::read_dir(target_dir).ok()?;
+    let path = entries
+        .flatten()
+        .find(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case("silkcfg.dat"))
+        })?
+        .path();
+    let bytes = fs::read(path).ok()?;
+    parse_silkcfg_resolution(&bytes)
+}
+
+/// Parses width and height (u32 LE at offsets 8 and 12) from Silkroad's 23-byte `silkcfg.dat`.
+pub fn parse_silkcfg_resolution(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 16 {
+        return None;
+    }
+    let width = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+    let height = u32::from_le_bytes(bytes[12..16].try_into().ok()?);
+    if (640..=7680).contains(&width) && (480..=4320).contains(&height) {
+        Some((width, height))
+    } else {
+        None
+    }
+}
+
+/// Links standard TrueType fonts from XDG/system font directories and the Wine runner into `fonts_dir`.
+pub fn provision_system_fonts(
+    fonts_dir: &Path,
+    env: &BTreeMap<String, String>,
+    wine_bin: Option<&Path>,
+) -> Result<usize, RuntimeError> {
+    let mut search_roots = Vec::new();
+    if let Some(wine) = wine_bin {
+        if let Some(bin_dir) = wine.parent() {
+            if let Some(root) = bin_dir.parent() {
+                search_roots.push(root.join("share/wine/fonts"));
+            }
+        }
+    }
+    if let Some(xdg) = env.get("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        search_roots.push(PathBuf::from(xdg).join("fonts"));
+    } else if let Some(home) = env.get("HOME").filter(|v| !v.is_empty()) {
+        search_roots.push(PathBuf::from(home).join(".local/share/fonts"));
+    }
+    let data_dirs = env
+        .get("XDG_DATA_DIRS")
+        .map(String::as_str)
+        .filter(|v| !v.is_empty())
+        .unwrap_or("/usr/local/share:/usr/share");
+    for dir in std::env::split_paths(data_dirs) {
+        search_roots.push(dir.join("fonts"));
+        search_roots.push(dir.join("wine/fonts"));
+    }
+
+    provision_fonts_from_roots(fonts_dir, &search_roots)
+}
+
+/// Searches `search_roots` (bounded depth) and links matching TrueType fonts into `fonts_dir`.
+pub fn provision_fonts_from_roots(
+    fonts_dir: &Path,
+    search_roots: &[PathBuf],
+) -> Result<usize, RuntimeError> {
+    fs::create_dir_all(fonts_dir)?;
+    let mut found: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for root in search_roots {
+        if found.len() == TARGET_FONT_FILES.len() {
+            break;
+        }
+        collect_matching_fonts(root, 4, &mut found);
+    }
+
+    let mut linked = 0usize;
+    for (file_name, src) in found {
+        let dst = fonts_dir.join(&file_name);
+        if dst.exists() || is_symlink(&dst) {
+            continue;
+        }
+        if create_file_symlink(&src, &dst).is_ok() || fs::copy(&src, &dst).is_ok() {
+            linked += 1;
+        }
+    }
+    Ok(linked)
+}
+
+fn collect_matching_fonts(dir: &Path, depth_remaining: usize, found: &mut BTreeMap<String, PathBuf>) {
+    if depth_remaining == 0 || !dir.is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            collect_matching_fonts(&path, depth_remaining - 1, found);
+        } else if ft.is_file() || (ft.is_symlink() && path.is_file()) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(canonical) = TARGET_FONT_FILES
+                .iter()
+                .find(|target| target.eq_ignore_ascii_case(&name))
+            {
+                found.entry((*canonical).to_string()).or_insert(path);
+            }
+        }
+    }
+}
+
+/// Checks whether the host OS has a `tr_TR.UTF-8` locale installed (via `locale -a`).
+pub fn host_has_turkish_utf8_locale() -> bool {
+    Command::new("locale")
+        .arg("-a")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .is_some_and(|o| has_turkish_utf8_locale(&String::from_utf8_lossy(&o.stdout)))
+}
+
+/// Pure parser checking whether `locale -a` output contains `tr_TR.UTF-8` / `tr_TR.utf8`.
+pub fn has_turkish_utf8_locale(locale_a_output: &str) -> bool {
+    locale_a_output.lines().any(|line| {
+        let norm = line.trim().to_ascii_lowercase().replace('-', "");
+        norm == "tr_tr.utf8"
+    })
+}
+
+/// Idempotently writes Windows-1254 (Turkish) NLS codepage keys into `system.reg`
+/// (`ACP=1254`, `OEMCP=857`, `MACCP=10081`) so CP1254 Turkish characters render cleanly.
+pub fn apply_turkish_codepage_to_system_reg(system_reg_path: &Path) -> Result<bool, RuntimeError> {
+    if let Some(parent) = system_reg_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let original = fs::read_to_string(system_reg_path)
+        .unwrap_or_else(|_| "WINE REGISTRY Version 2\n;; Managed by sro-runtime\n\n".to_string());
+    let updated = upsert_registry_section_values(
+        &original,
+        "[System\\\\CurrentControlSet\\\\Control\\\\Nls\\\\CodePage]",
+        &[
+            ("ACP", "1254"),
+            ("MACCP", "10081"),
+            ("OEMCP", "857"),
+        ],
+    );
+
+    if updated == original && system_reg_path.exists() {
+        return Ok(false);
+    }
+
+    fs::write(system_reg_path, updated)?;
+    Ok(true)
+}
+
+/// Selects the best available Turkish-capable UI font pair `(tahoma_fallback, arial_fallback)`
+/// based on the font files actually linked into `fonts_dir`.
+pub fn select_turkish_font_fallbacks(fonts_dir: &Path) -> (&'static str, &'static str) {
+    let has_file = |name: &str| {
+        let p = fonts_dir.join(name);
+        p.exists() || is_symlink(&p)
+    };
+    let has_dejavu = has_file("DejaVuSans.ttf");
+    let has_liberation = has_file("LiberationSans-Regular.ttf");
+    let has_noto = has_file("NotoSans-Regular.ttf");
+    let has_tahoma = has_file("tahoma.ttf");
+
+    let primary_sans = if has_dejavu {
+        "DejaVu Sans"
+    } else if has_liberation {
+        "Liberation Sans"
+    } else if has_noto {
+        "Noto Sans"
+    } else if has_tahoma {
+        "Tahoma"
+    } else {
+        "DejaVu Sans"
+    };
+
+    let arial_fallback = if has_liberation {
+        "Liberation Sans"
+    } else {
+        primary_sans
+    };
+
+    (primary_sans, arial_fallback)
+}
+
+/// Idempotently writes Windows `FontSubstitutes` mappings (including Turkish charset `162`)
+/// into `system.reg` for crisp UI/chat text.
+pub fn apply_font_substitutes_to_system_reg(
+    system_reg_path: &Path,
+    fonts_dir: &Path,
+) -> Result<bool, RuntimeError> {
+    if let Some(parent) = system_reg_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let (primary_sans, arial_fallback) = select_turkish_font_fallbacks(fonts_dir);
+    let original = fs::read_to_string(system_reg_path)
+        .unwrap_or_else(|_| "WINE REGISTRY Version 2\n;; Managed by sro-runtime\n\n".to_string());
+    let updated = upsert_registry_section_values(
+        &original,
+        "[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\FontSubstitutes]",
+        &[
+            ("Arial", arial_fallback),
+            ("Arial,162", arial_fallback),
+            ("MS Sans Serif", primary_sans),
+            ("MS Sans Serif,162", primary_sans),
+            ("MS Shell Dlg", primary_sans),
+            ("MS Shell Dlg 2", primary_sans),
+            ("Tahoma", primary_sans),
+            ("Tahoma,162", primary_sans),
+        ],
+    );
+
+    if updated == original && system_reg_path.exists() {
+        return Ok(false);
+    }
+
+    fs::write(system_reg_path, updated)?;
+    Ok(true)
+}
+
+/// Detects the active desktop resolution via `SRO_DESKTOP_RESOLUTION`, `xrandr --current`, or DRM sysfs.
+pub fn detect_desktop_resolution(env: &BTreeMap<String, String>) -> Option<(u32, u32)> {
+    if let Some(raw) = env.get("SRO_DESKTOP_RESOLUTION").filter(|v| !v.trim().is_empty()) {
+        if let Some(res) = parse_resolution_pair(raw) {
+            return Some(res);
+        }
+    }
+
+    if let Ok(output) = Command::new("xrandr").arg("--current").output() {
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if let Some(res) = parse_xrandr_current_resolution(&stdout) {
+                return Some(res);
+            }
+        }
+    }
+
+    read_drm_primary_mode(Path::new("/sys/class/drm"))
+}
+
+/// Parses active resolution from `xrandr --current` output (e.g. `current 1920 x 1080` or `1920x1080 ... *`).
+pub fn parse_xrandr_current_resolution(output: &str) -> Option<(u32, u32)> {
+    for line in output.lines() {
+        if line.contains('*') {
+            if let Some(first_token) = line.split_whitespace().next() {
+                if let Some(res) = parse_resolution_pair(first_token) {
+                    return Some(res);
+                }
+            }
+        }
+    }
+    for line in output.lines() {
+        if let Some(idx) = line.find("current ") {
+            let rest = &line[idx + "current ".len()..];
+            let chunk = rest.split(',').next().unwrap_or(rest).trim();
+            if let Some((w_str, h_str)) = chunk.split_once('x') {
+                if let (Ok(w), Ok(h)) = (w_str.trim().parse::<u32>(), h_str.trim().parse::<u32>()) {
+                    if (640..=7680).contains(&w) && (480..=4320).contains(&h) {
+                        return Some((w, h));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_resolution_pair(raw: &str) -> Option<(u32, u32)> {
+    let (w_str, h_str) = raw.trim().split_once(['x', 'X'])?;
+    let w = w_str.trim().parse::<u32>().ok()?;
+    let h = h_str.trim().parse::<u32>().ok()?;
+    if (640..=7680).contains(&w) && (480..=4320).contains(&h) {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
+fn read_drm_primary_mode(drm_dir: &Path) -> Option<(u32, u32)> {
+    let entries = fs::read_dir(drm_dir).ok()?;
+    for entry in entries.flatten() {
+        let modes_path = entry.path().join("modes");
+        if let Ok(content) = fs::read_to_string(modes_path) {
+            if let Some(first_line) = content.lines().next() {
+                if let Some(res) = parse_resolution_pair(first_line) {
+                    return Some(res);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Disables X11 fullscreen keyboard grabs in Wine's `user.reg` and toggles window decorations
+/// (`Decorated=N` for borderless windowed mode when game resolution matches desktop resolution).
+pub fn apply_x11_driver_safety_to_user_reg(
+    user_reg_path: &Path,
+    borderless: bool,
+) -> Result<bool, RuntimeError> {
+    if let Some(parent) = user_reg_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let original = fs::read_to_string(user_reg_path)
+        .unwrap_or_else(|_| "WINE REGISTRY Version 2\n;; Managed by sro-runtime\n\n".to_string());
+    let decorated = if borderless { "N" } else { "Y" };
+    let step1 = upsert_registry_section_values(
+        &original,
+        "[Software\\\\Wine\\\\X11 Driver]",
+        &[
+            ("Decorated", decorated),
+            ("GrabFullscreen", "N"),
+            ("Managed", "Y"),
+        ],
+    );
+    // Use black backdrop instead of default white so swapchain teardown never flashes white.
+    let updated = upsert_registry_section_values(
+        &step1,
+        "[Control Panel\\\\Colors]",
+        &[("AppWorkSpace", "0 0 0"), ("Background", "0 0 0")],
+    );
+
+    if updated == original && user_reg_path.exists() {
+        return Ok(false);
+    }
+
+    fs::write(user_reg_path, updated)?;
+    Ok(true)
+}
+
 /// Idempotently writes `[Software\\Wine\\DllOverrides]` rules into a server prefix `user.reg`.
 pub fn apply_dll_overrides_to_user_reg(
     user_reg_path: &Path,
@@ -563,7 +1087,11 @@ pub fn upsert_dll_overrides_section(content: &str, overrides: &[(&str, &str)]) -
         let trimmed = line.trim();
         if let Some((raw_key, raw_val)) = trimmed.split_once('=') {
             if let Some(key) = raw_key.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-                existing_keys.insert(key.to_ascii_lowercase(), raw_val.to_string());
+                let lower_key = key.to_ascii_lowercase();
+                if REMOVED_DLL_OVERRIDES.contains(&lower_key.as_str()) {
+                    continue;
+                }
+                existing_keys.insert(lower_key, raw_val.to_string());
                 continue;
             }
         }
@@ -693,7 +1221,7 @@ mod tests {
 
         let dxvk_cfg = DxvkConfig::for_cpu_cores(8);
         let env = BTreeMap::new();
-        let report = prepare_prefixes(&layout, &dxvk_cfg, &env, None, false).unwrap();
+        let report = prepare_prefixes(&layout, &dxvk_cfg, &env, None, false, false).unwrap();
 
         assert!(report.server_prefix_created);
         assert!(report.dxvk_conf_updated);
@@ -716,7 +1244,7 @@ mod tests {
         assert!(user_reg.contains("\"webview2loader\"=\"native,builtin\""));
 
         // Second run is idempotent and does not rewrite unchanged files.
-        let second = prepare_prefixes(&layout, &dxvk_cfg, &env, None, false).unwrap();
+        let second = prepare_prefixes(&layout, &dxvk_cfg, &env, None, false, false).unwrap();
         assert!(!second.server_prefix_created);
         assert!(!second.dxvk_conf_updated);
         assert!(!second.registry_overrides_updated);
@@ -733,6 +1261,7 @@ mod tests {
         let initial = "WINE REGISTRY Version 2\n\n\
 [Software\\\\Wine\\\\DllOverrides] 1700000000\n\
 \"d3d9\"=\"builtin\"\n\
+\"srchromium\"=\"\"\n\
 \"custom\"=\"native\"\n\n\
 [Software\\\\Wine\\\\Drivers] 1700000000\n\
 \"Audio\"=\"pulse\"\n";
@@ -742,6 +1271,7 @@ mod tests {
         assert!(updated.contains("\"d3d9\"=\"builtin\""));
         assert!(updated.contains("\"custom\"=\"native\""));
         assert!(updated.contains("\"d3dx9_43\"=\"native,builtin\""));
+        assert!(!updated.contains("\"srchromium\""));
         assert!(updated.contains("[Software\\\\Wine\\\\Drivers]"));
         assert!(updated.contains("\"Audio\"=\"pulse\""));
     }
@@ -757,5 +1287,138 @@ mod tests {
         let slow = Command::new("sh").args(["-c", "sleep 10"]).spawn().unwrap();
         let timed_out = wait_child_with_timeout(slow, Duration::from_millis(120)).unwrap();
         assert!(timed_out.is_none());
+    }
+
+    #[test]
+    fn parses_cpuinfo_and_normalizes_system_reg_hardware_identity_idempotently() {
+        let cpuinfo = "processor\t: 0\nvendor_id\t: GenuineIntel\nmodel name\t: Intel(R) Core(TM) i7-10750H CPU @ 2.60GHz\n";
+        let cpu = parse_cpuinfo_model_name(cpuinfo).unwrap();
+        assert_eq!(cpu, "Intel(R) Core(TM) i7-10750H CPU @ 2.60GHz");
+
+        let root = create_temp_dir("hw_identity");
+        let sys_reg = root.join("system.reg");
+        fs::write(
+            &sys_reg,
+            "WINE REGISTRY Version 2\n#arch=win64\n\n\
+[Hardware\\\\Description\\\\System] 1700000000\n\
+\"Identifier\"=\"Wine\"\n\
+\"KeepMe\"=\"yes\"\n\n\
+[Software\\\\Other] 1700000000\n\
+\"Foo\"=\"Bar\"\n",
+        )
+        .unwrap();
+
+        assert!(apply_hardware_identity_to_system_reg(&sys_reg, &cpu).unwrap());
+        let text = fs::read_to_string(&sys_reg).unwrap();
+        assert!(text.contains("\"Identifier\"=\"AT/AT COMPATIBLE\""));
+        assert!(text.contains("\"SystemBiosVersion\"=\"ALASKA - 1072009\""));
+        assert!(text.contains("\"VideoBiosVersion\"=\"NVIDIA\""));
+        assert!(text.contains("\"KeepMe\"=\"yes\""));
+        assert!(text.contains("[HARDWARE\\\\DESCRIPTION\\\\System\\\\CentralProcessor\\\\0]"));
+        assert!(text.contains("\"ProcessorNameString\"=\"Intel(R) Core(TM) i7-10750H CPU @ 2.60GHz\""));
+        assert!(text.contains("[Software\\\\Other]"));
+
+        // Second pass is strictly idempotent.
+        assert!(!apply_hardware_identity_to_system_reg(&sys_reg, &cpu).unwrap());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parses_silkcfg_resolution_and_writes_x11_grab_safety_to_user_reg() {
+        let silkcfg: [u8; 23] = [
+            0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+            0x00, 0x05, 0x00, 0x00, // 1280
+            0x00, 0x04, 0x00, 0x00, // 1024
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+        ];
+        assert_eq!(parse_silkcfg_resolution(&silkcfg), Some((1280, 1024)));
+        assert_eq!(parse_silkcfg_resolution(&[0u8; 8]), None);
+
+        let root = create_temp_dir("x11_safety");
+        let user_reg = root.join("user.reg");
+        assert!(apply_x11_driver_safety_to_user_reg(&user_reg, false).unwrap());
+        let text = fs::read_to_string(&user_reg).unwrap();
+        assert!(text.contains("[Software\\\\Wine\\\\X11 Driver]"));
+        assert!(text.contains("\"GrabFullscreen\"=\"N\""));
+        assert!(text.contains("\"Managed\"=\"Y\""));
+        assert!(text.contains("\"Decorated\"=\"Y\""));
+        assert!(!apply_x11_driver_safety_to_user_reg(&user_reg, false).unwrap());
+
+        // Borderless mode switches Decorated to N when resolution matches desktop.
+        assert!(apply_x11_driver_safety_to_user_reg(&user_reg, true).unwrap());
+        let borderless_text = fs::read_to_string(&user_reg).unwrap();
+        assert!(borderless_text.contains("\"Decorated\"=\"N\""));
+
+        let xrandr = "Screen 0: minimum 8 x 8, current 1920 x 1080, maximum 32767 x 32767\n\
+eDP-1 connected primary 1920x1080+0+0\n\
+   1920x1080     60.00*+  144.00\n";
+        assert_eq!(parse_xrandr_current_resolution(xrandr), Some((1920, 1080)));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn provisions_system_fonts_and_writes_font_substitutes() {
+        let root = create_temp_dir("fonts");
+        let src_fonts = root.join("share/fonts/truetype/dejavu");
+        let dst_fonts = root.join("base-prefix/drive_c/windows/Fonts");
+        let sys_reg = root.join("server/system.reg");
+        fs::create_dir_all(&src_fonts).unwrap();
+        fs::write(src_fonts.join("DejaVuSans.ttf"), b"ttf").unwrap();
+        fs::write(src_fonts.join("LiberationSans-Regular.ttf"), b"ttf").unwrap();
+
+        let count = provision_fonts_from_roots(&dst_fonts, &[root.join("share/fonts")]).unwrap();
+        assert_eq!(count, 2);
+        assert!(dst_fonts.join("DejaVuSans.ttf").exists());
+        assert!(dst_fonts.join("LiberationSans-Regular.ttf").exists());
+
+        assert!(apply_font_substitutes_to_system_reg(&sys_reg, &dst_fonts).unwrap());
+        let text = fs::read_to_string(&sys_reg).unwrap();
+        assert!(text.contains("[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\FontSubstitutes]"));
+        assert!(text.contains("\"Tahoma\"=\"DejaVu Sans\""));
+        assert!(text.contains("\"Tahoma,162\"=\"DejaVu Sans\""));
+        assert!(text.contains("\"Arial\"=\"Liberation Sans\""));
+        assert!(text.contains("\"Arial,162\"=\"Liberation Sans\""));
+        assert!(text.contains("\"MS Sans Serif\"=\"DejaVu Sans\""));
+        assert!(!apply_font_substitutes_to_system_reg(&sys_reg, &dst_fonts).unwrap());
+
+        // Fallback when only LiberationSans is present.
+        let lib_only = root.join("lib_only_fonts");
+        fs::create_dir_all(&lib_only).unwrap();
+        fs::write(lib_only.join("LiberationSans-Regular.ttf"), b"ttf").unwrap();
+        assert_eq!(
+            select_turkish_font_fallbacks(&lib_only),
+            ("Liberation Sans", "Liberation Sans")
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn applies_turkish_cp1254_codepage_and_detects_locale() {
+        assert!(has_turkish_utf8_locale("C\nen_US.utf8\ntr_TR.utf8\n"));
+        assert!(has_turkish_utf8_locale("tr_TR.UTF-8\n"));
+        assert!(!has_turkish_utf8_locale("C\nPOSIX\nen_US.utf8\n"));
+
+        let root = create_temp_dir("cp1254");
+        let sys_reg = root.join("system.reg");
+        fs::write(
+            &sys_reg,
+            "WINE REGISTRY Version 2\n\n\
+[SYSTEM\\\\CurrentControlSet\\\\Control\\\\Nls\\\\CodePage] 1700000000\n\
+\"ACP\"=\"1252\"\n\
+\"OEMCP\"=\"437\"\n",
+        )
+        .unwrap();
+
+        assert!(apply_turkish_codepage_to_system_reg(&sys_reg).unwrap());
+        let text = fs::read_to_string(&sys_reg).unwrap();
+        assert!(text.contains("\"ACP\"=\"1254\""));
+        assert!(text.contains("\"OEMCP\"=\"857\""));
+        assert!(text.contains("\"MACCP\"=\"10081\""));
+        assert!(!apply_turkish_codepage_to_system_reg(&sys_reg).unwrap());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

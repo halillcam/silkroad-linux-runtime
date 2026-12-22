@@ -183,6 +183,7 @@ type FnCreateSimpleWindow = unsafe extern "C" fn(
     c_ulong,
 ) -> Window;
 type FnDestroyWindow = unsafe extern "C" fn(*mut Display, Window) -> c_int;
+type FnUnmapWindow = unsafe extern "C" fn(*mut Display, Window) -> c_int;
 type FnStoreName = unsafe extern "C" fn(*mut Display, Window, *const c_char) -> c_int;
 type FnInternAtom = unsafe extern "C" fn(*mut Display, *const c_char, c_int) -> Atom;
 type FnChangeProperty = unsafe extern "C" fn(
@@ -242,6 +243,7 @@ type FnCopyArea = unsafe extern "C" fn(
     c_int,
 ) -> c_int;
 type FnFlush = unsafe extern "C" fn(*mut Display) -> c_int;
+type FnSync = unsafe extern "C" fn(*mut Display, c_int) -> c_int;
 type FnPending = unsafe extern "C" fn(*mut Display) -> c_int;
 type FnNextEvent = unsafe extern "C" fn(*mut Display, *mut XEvent) -> c_int;
 type FnLookupKeysym = unsafe extern "C" fn(*mut XEvent, c_int) -> c_ulong;
@@ -316,6 +318,7 @@ struct X11Api {
     display_width: FnDisplayWidth,
     display_height: FnDisplayHeight,
     create_simple_window: FnCreateSimpleWindow,
+    unmap_window: FnUnmapWindow,
     destroy_window: FnDestroyWindow,
     store_name: FnStoreName,
     intern_atom: FnInternAtom,
@@ -334,6 +337,7 @@ struct X11Api {
     put_image: FnPutImage,
     copy_area: FnCopyArea,
     flush: FnFlush,
+    sync: FnSync,
     pending: FnPending,
     next_event: FnNextEvent,
     lookup_keysym: FnLookupKeysym,
@@ -357,6 +361,7 @@ impl X11Api {
                 display_width: lib.sym("XDisplayWidth")?,
                 display_height: lib.sym("XDisplayHeight")?,
                 create_simple_window: lib.sym("XCreateSimpleWindow")?,
+                unmap_window: lib.sym("XUnmapWindow")?,
                 destroy_window: lib.sym("XDestroyWindow")?,
                 store_name: lib.sym("XStoreName")?,
                 intern_atom: lib.sym("XInternAtom")?,
@@ -375,6 +380,7 @@ impl X11Api {
                 put_image: lib.sym("XPutImage")?,
                 copy_area: lib.sym("XCopyArea")?,
                 flush: lib.sym("XFlush")?,
+                sync: lib.sym("XSync")?,
                 pending: lib.sym("XPending")?,
                 next_event: lib.sym("XNextEvent")?,
                 lookup_keysym: lib.sym("XLookupKeysym")?,
@@ -1008,7 +1014,11 @@ impl Drop for X11SplashWindow {
             }
             (self.x11.free_pixmap)(self.display, self.pixmap);
             (self.x11.free_gc)(self.display, self.gc);
+            // Explicitly unmap, destroy, and sync with the X server before closing the display
+            // so the compositor immediately clears the window region without a blank frame flash.
+            (self.x11.unmap_window)(self.display, self.window);
             (self.x11.destroy_window)(self.display, self.window);
+            (self.x11.sync)(self.display, 0);
             (self.x11.close_display)(self.display);
         }
     }

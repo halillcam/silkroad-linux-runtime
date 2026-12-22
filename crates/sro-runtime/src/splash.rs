@@ -1,12 +1,15 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::time::Duration;
 
 use sro_core::{should_enable_splash, write_splash_message, SplashMessage};
 use tracing::warn;
 
-use crate::prefix::resolve_binary;
+use crate::prefix::{resolve_binary, wait_child_with_timeout};
 use crate::provisioner::{ProgressReporter, ProvisionProgress, ProvisionStage, TracingProgressReporter};
+
+const SPLASH_REAP_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct SplashProcess {
     child: Child,
@@ -130,7 +133,9 @@ impl SplashClient {
     fn reap(&mut self) {
         if let Some(mut proc) = self.process.take() {
             drop(proc.stdin.take());
-            let _ = proc.child.wait();
+            if let Ok(None) = wait_child_with_timeout(proc.child, SPLASH_REAP_TIMEOUT) {
+                warn!("sro-splash did not exit within 2s and was terminated");
+            }
         }
     }
 }
