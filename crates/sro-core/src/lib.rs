@@ -2,10 +2,15 @@ pub mod detector;
 pub mod error;
 pub mod logging;
 pub mod pe;
+pub mod splash_ipc;
 
 pub use detector::{detect_target, DetectionReason, DetectionResult, TargetKind};
 pub use error::{CoreError, CoreResult};
 pub use pe::{read_pe_version_info, PeVersionInfo};
+pub use splash_ipc::{
+    has_display_server, should_enable_splash, write_splash_message, SplashMessage,
+    SplashProtocolError, SPLASH_PROTOCOL_VERSION,
+};
 
 pub const WORKSPACE_VERSION: &str = env!("CARGO_PKG_VERSION");
 

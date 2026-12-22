@@ -1,6 +1,8 @@
 pub mod dxvk;
 pub mod gpu;
 pub mod prefix;
+pub mod provisioner;
+pub mod splash;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -14,7 +16,9 @@ use tracing::{info, warn};
 
 use crate::dxvk::{discover_dxvk_bundle, merge_dll_overrides, DxvkConfig, DEFAULT_DLL_OVERRIDES};
 use crate::gpu::{build_gpu_env, detect_gpus, GpuReport};
-use crate::prefix::{prepare_prefixes, resolve_binary, PrefixLayout, PrefixPrepReport};
+use crate::prefix::{prepare_prefixes, PrefixLayout, PrefixPrepReport};
+use crate::provisioner::{ensure_dxvk, ensure_wine_runner, ProvisionPaths, ResolvedWine};
+use crate::splash::{SplashClient, SplashProgressReporter};
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
@@ -38,6 +42,9 @@ pub enum RuntimeError {
 
     #[error("prefix initialization failed: {0}")]
     PrefixInit(String),
+
+    #[error("provisioning error: {0}")]
+    Provision(String),
 
     #[error("failed to execute Wine tool ({tool}): {source}")]
     WineToolFailed {
@@ -68,12 +75,20 @@ pub enum RuntimeError {
 pub enum RuntimeCommand {
     Version,
     NoOp,
+    ProvisionOnly {
+        install_runner: bool,
+        install_dxvk: bool,
+        no_splash: bool,
+    },
     Launch {
         target: PathBuf,
         args: Vec<OsString>,
         kind_override: Option<TargetKind>,
         dry_run: bool,
         prepare_only: bool,
+        install_runner: bool,
+        install_dxvk: bool,
+        no_splash: bool,
     },
 }
 
@@ -84,7 +99,7 @@ pub struct LaunchPlan {
     pub target: PathBuf,
     pub target_dir: PathBuf,
     pub args: Vec<OsString>,
-    pub wine_bin: Option<PathBuf>,
+    pub wine: Option<ResolvedWine>,
     pub gpu: GpuReport,
     pub dxvk_config: DxvkConfig,
     pub dxvk_bundle: Option<PathBuf>,
@@ -103,10 +118,10 @@ impl LaunchPlan {
         lines.push(format!("args_count={}", self.args.len()));
         lines.push(format!(
             "wine={}",
-            self.wine_bin
+            self.wine
                 .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "not-found".to_string())
+                .map(|w| format!("{} (source={})", w.binary.display(), w.source.as_str()))
+                .unwrap_or_else(|| "not-found (source=missing)".to_string())
         ));
         lines.push(format!("gpu_count={}", self.gpu.devices.len()));
         lines.push(format!("gpu_hybrid={}", self.gpu.is_hybrid));
@@ -139,7 +154,7 @@ impl LaunchPlan {
             "dxvk_bundle={}",
             self.dxvk_bundle
                 .as_ref()
-                .map(|p| p.display().to_string())
+                .map(|p| format!("found ({})", p.display()))
                 .unwrap_or_else(|| "missing".to_string())
         ));
         lines.push(format!(
@@ -198,6 +213,9 @@ where
     let mut kind_override = None;
     let mut dry_run = false;
     let mut prepare_only = false;
+    let mut install_runner = false;
+    let mut install_dxvk = false;
+    let mut no_splash = false;
     let mut target: Option<PathBuf> = None;
     let mut passthrough_args = Vec::new();
 
@@ -211,6 +229,19 @@ where
             }
             Some("--prepare-only") if target.is_none() => {
                 prepare_only = true;
+            }
+            Some("--install-runner") if target.is_none() => {
+                install_runner = true;
+            }
+            Some("--install-dxvk") if target.is_none() => {
+                install_dxvk = true;
+            }
+            Some("--provision") if target.is_none() => {
+                install_runner = true;
+                install_dxvk = true;
+            }
+            Some("--no-splash") if target.is_none() => {
+                no_splash = true;
             }
             Some("--kind") if target.is_none() => {
                 let value = iter
@@ -254,9 +285,17 @@ where
             kind_override,
             dry_run,
             prepare_only,
+            install_runner,
+            install_dxvk,
+            no_splash,
         }),
         None if dry_run => Err(RuntimeError::MissingExecutablePath("--dry-run")),
         None if prepare_only => Err(RuntimeError::MissingExecutablePath("--prepare-only")),
+        None if install_runner || install_dxvk => Ok(RuntimeCommand::ProvisionOnly {
+            install_runner,
+            install_dxvk,
+            no_splash,
+        }),
         None => Ok(RuntimeCommand::NoOp),
     }
 }
@@ -272,9 +311,10 @@ pub fn build_launch_plan(
     let gpu = detect_gpus();
     let dxvk_config = DxvkConfig::for_host();
     let layout = PrefixLayout::from_env_for_target(host_env, &target)?;
+    let provision_paths = ProvisionPaths::from_data_root(layout.data_root.clone());
     let home_dir = host_env.get("HOME").map(PathBuf::from);
     let dxvk_bundle = discover_dxvk_bundle(host_env, home_dir.as_deref()).map(|b| b.root);
-    let wine_bin = resolve_binary("wine", host_env);
+    let wine = crate::provisioner::resolve_wine_runner(&provision_paths, host_env);
 
     let env = assemble_launch_env(&gpu, &layout, host_env);
     let target_dir = target
@@ -288,7 +328,7 @@ pub fn build_launch_plan(
         target,
         target_dir,
         args,
-        wine_bin,
+        wine,
         gpu,
         dxvk_config,
         dxvk_bundle,
@@ -394,9 +434,52 @@ where
         RuntimeCommand::NoOp => {
             info!(
                 component = Component::Runtime.as_str(),
-                "sro-runtime ready; pass --dry-run, --prepare-only, or a Silkroad executable path"
+                "sro-runtime ready; pass --dry-run, --prepare-only, --install-runner, --install-dxvk, or a Silkroad executable path"
             );
             Ok(Component::Runtime.version_banner())
+        }
+        RuntimeCommand::ProvisionOnly {
+            install_runner,
+            install_dxvk,
+            no_splash,
+        } => {
+            let host_env = collect_host_env();
+            let paths = ProvisionPaths::from_env(&host_env)?;
+            let mut splash =
+                SplashClient::maybe_spawn(&host_env, no_splash, "Silkroad Online", Some("Setup"));
+            let mut lines = vec![format!("[provision] component={}", Component::Runtime.as_str())];
+
+            if install_runner {
+                let mut reporter = SplashProgressReporter::new(&mut splash);
+                match ensure_wine_runner(&paths, &host_env, true, &mut reporter) {
+                    Ok(wine) => {
+                        lines.push(format!(
+                            "wine={} (source={})",
+                            wine.binary.display(),
+                            wine.source.as_str()
+                        ));
+                    }
+                    Err(err) => {
+                        splash.fail(err.to_string());
+                        return Err(err.into());
+                    }
+                }
+            }
+            if install_dxvk {
+                let mut reporter = SplashProgressReporter::new(&mut splash);
+                match ensure_dxvk(&paths, &host_env, true, &mut reporter) {
+                    Ok(dxvk_dir) => {
+                        lines.push(format!("dxvk_bundle=found ({})", dxvk_dir.display()));
+                    }
+                    Err(err) => {
+                        splash.fail(err.to_string());
+                        return Err(err.into());
+                    }
+                }
+            }
+
+            splash.finish(Some("Provisioning complete".to_string()));
+            Ok(lines.join("\n"))
         }
         RuntimeCommand::Launch {
             target,
@@ -404,9 +487,12 @@ where
             kind_override,
             dry_run,
             prepare_only,
+            install_runner,
+            install_dxvk,
+            no_splash,
         } => {
             let host_env = collect_host_env();
-            let plan = build_launch_plan(target, args, kind_override, &host_env)?;
+            let mut plan = build_launch_plan(target, args, kind_override, &host_env)?;
 
             info!(
                 component = Component::Runtime.as_str(),
@@ -429,29 +515,130 @@ where
                 return Ok(plan.format_summary("dry-run", None));
             }
 
-            let prep = prepare_prefixes(
+            let title = match plan.kind {
+                TargetKind::SilkroadBot => "Silkroad Bot",
+                _ => "Silkroad Online",
+            };
+            let server_label = plan
+                .target_dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty() && s != ".");
+            let mut splash =
+                SplashClient::maybe_spawn(&host_env, no_splash, title, server_label.as_deref());
+
+            let gpu_name = plan
+                .gpu
+                .selected
+                .as_ref()
+                .map(|g| g.display_name())
+                .unwrap_or_else(|| "Default renderer".to_string());
+            splash.progress(
+                "gpu",
+                Some(12),
+                format!("GPU selected: {gpu_name}"),
+                Some(format!("Sync: {}", plan.gpu.sync_mode.as_str())),
+            );
+
+            let provision_paths = ProvisionPaths::from_data_root(plan.layout.data_root.clone());
+
+            if install_runner || plan.wine.is_none() {
+                splash.progress(
+                    "wine",
+                    Some(25),
+                    "Checking portable Wine runner...",
+                    None,
+                );
+                let mut reporter = SplashProgressReporter::new(&mut splash);
+                let resolved =
+                    match ensure_wine_runner(&provision_paths, &host_env, install_runner, &mut reporter) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            splash.fail(err.to_string());
+                            return Err(err.into());
+                        }
+                    };
+                plan.wine = Some(resolved);
+            }
+
+            if install_dxvk || plan.dxvk_bundle.is_none() {
+                splash.progress("dxvk", Some(50), "Checking DXVK Vulkan layer...", None);
+                let mut reporter = SplashProgressReporter::new(&mut splash);
+                match ensure_dxvk(&provision_paths, &host_env, install_dxvk, &mut reporter) {
+                    Ok(dir) => plan.dxvk_bundle = Some(dir),
+                    Err(err) if !install_dxvk => {
+                        warn!(error = %err, "automatic DXVK provisioning failed; continuing without DXVK bundle");
+                    }
+                    Err(err) => {
+                        splash.fail(err.to_string());
+                        return Err(err.into());
+                    }
+                }
+            }
+
+            splash.progress(
+                "prefix",
+                Some(80),
+                "Preparing Wine prefix and dxvk.conf...",
+                Some("d3d9=n,b · GPL enabled".to_string()),
+            );
+            let wine_bin_ref = plan.wine.as_ref().map(|w| w.binary.as_path());
+            let prep = match prepare_prefixes(
                 &plan.layout,
                 &plan.dxvk_config,
                 &host_env,
-                plan.wine_bin.as_deref(),
+                wine_bin_ref,
                 !prepare_only,
-            )?;
+            ) {
+                Ok(p) => p,
+                Err(err) => {
+                    splash.fail(err.to_string());
+                    return Err(err.into());
+                }
+            };
 
             if prepare_only {
+                splash.finish(Some("Environment ready".to_string()));
                 return Ok(plan.format_summary("prepare-only", Some(&prep)));
             }
 
-            let wine_bin = plan.wine_bin.as_deref().ok_or(RuntimeError::WineNotFound)?;
+            let wine_bin = match plan.wine.as_ref().map(|w| w.binary.as_path()) {
+                Some(bin) => bin,
+                None => {
+                    splash.fail(RuntimeError::WineNotFound.to_string());
+                    return Err(RuntimeError::WineNotFound.into());
+                }
+            };
             if plan.dxvk_bundle.is_none() {
                 warn!("DXVK bundle not installed; Wine will fall back to builtin d3d9 if native d3d9.dll is absent");
             }
 
-            let mut child = build_game_command(&plan, wine_bin)
-                .spawn()
-                .map_err(|source| RuntimeError::SpawnFailed {
-                    wine: wine_bin.to_path_buf(),
-                    source,
-                })?;
+            let exe_label = plan
+                .target
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Silkroad.exe".to_string());
+            splash.progress(
+                "launch",
+                Some(96),
+                format!("Launching {exe_label}..."),
+                Some(format!("Wine: {}", wine_bin.display())),
+            );
+
+            let mut child = match build_game_command(&plan, wine_bin).spawn() {
+                Ok(child) => child,
+                Err(source) => {
+                    let err = RuntimeError::SpawnFailed {
+                        wine: wine_bin.to_path_buf(),
+                        source,
+                    };
+                    splash.fail(err.to_string());
+                    return Err(err.into());
+                }
+            };
+
+            // Close and reap `sro-splash` immediately once the game process starts (0 MB resident UI).
+            splash.finish(Some("Game launched".to_string()));
 
             info!(
                 pid = child.id(),
@@ -514,18 +701,39 @@ mod tests {
                 kind_override: Some(TargetKind::SilkroadClient),
                 dry_run: true,
                 prepare_only: false,
+                install_runner: false,
+                install_dxvk: false,
+                no_splash: false,
             }
         );
 
-        let prep = parse_args(["--prepare-only", "/games/sro/Silkroad.exe"]).unwrap();
+        let prep = parse_args(["--prepare-only", "--no-splash", "/games/sro/Silkroad.exe"]).unwrap();
         assert!(matches!(
             prep,
             RuntimeCommand::Launch {
                 prepare_only: true,
                 dry_run: false,
+                no_splash: true,
                 ..
             }
         ));
+
+        assert_eq!(
+            parse_args(["--install-dxvk"]).unwrap(),
+            RuntimeCommand::ProvisionOnly {
+                install_runner: false,
+                install_dxvk: true,
+                no_splash: false,
+            }
+        );
+        assert_eq!(
+            parse_args(["--install-runner", "--no-splash"]).unwrap(),
+            RuntimeCommand::ProvisionOnly {
+                install_runner: true,
+                install_dxvk: false,
+                no_splash: true,
+            }
+        );
     }
 
     #[test]
@@ -635,7 +843,11 @@ mod tests {
             target: PathBuf::from("/games/Golden Online/Silkroad.exe"),
             target_dir: PathBuf::from("/games/Golden Online"),
             args: vec![OsString::from("/0"), OsString::from("two words")],
-            wine_bin: Some(PathBuf::from("/usr/bin/wine")),
+            wine: Some(ResolvedWine {
+                binary: PathBuf::from("/usr/bin/wine"),
+                source: crate::provisioner::WineSource::System,
+                root: None,
+            }),
             gpu,
             dxvk_config: DxvkConfig::for_cpu_cores(4),
             dxvk_bundle: None,
