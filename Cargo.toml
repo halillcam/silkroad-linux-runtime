@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sro-core",
+    "crates/sro-router",
+    "crates/sro-runtime",
+    "crates/sro-splash",
+    "crates/sro-injector",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["sro-linux-runtime contributors"]
+
+[workspace.dependencies]
+anyhow = "1.0"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+sro-core = { path = "crates/sro-core" }
