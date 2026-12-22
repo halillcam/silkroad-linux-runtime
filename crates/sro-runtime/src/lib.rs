@@ -1312,7 +1312,15 @@ mod tests {
         let injector_bin = root.join("sro-injector.exe");
         fs::write(&launcher, b"stub").unwrap();
         fs::write(&client, b"stub").unwrap();
-        fs::write(&guard, b"stub").unwrap();
+        let mut pe32_dll = vec![0u8; 128];
+        pe32_dll[0..2].copy_from_slice(b"MZ");
+        pe32_dll[0x3C..0x40].copy_from_slice(&64u32.to_le_bytes());
+        pe32_dll[64..68].copy_from_slice(b"PE\0\0");
+        pe32_dll[68..70].copy_from_slice(&0x014Cu16.to_le_bytes());
+        pe32_dll[84..86].copy_from_slice(&2u16.to_le_bytes());
+        pe32_dll[86..88].copy_from_slice(&0x2000u16.to_le_bytes());
+        pe32_dll[88..90].copy_from_slice(&0x010Bu16.to_le_bytes());
+        fs::write(&guard, pe32_dll).unwrap();
         fs::write(game_dir.join("Media.pk2"), b"").unwrap();
         fs::write(game_dir.join("Data.pk2"), b"").unwrap();
         fs::write(&injector_bin, b"stub").unwrap();

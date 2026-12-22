@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use sro_core::{detect_target, TargetKind};
+use sro_core::{detect_target, is_pe32_dll, TargetKind};
 
 use crate::RuntimeError;
 
@@ -32,33 +32,20 @@ const EXCLUDED_CLIENT_PREFIXES: &[&str] = &[
     "dxsetup",
 ];
 
-const KNOWN_GUARD_STEMS: &[&str] = &[
-    "maxiguard",
-    "vsroguard",
-    "fguard",
-    "kguard",
-    "kguardedge",
-    "sroguard",
-    "xguard",
-    "mguard",
-    "bguard",
-    "pguard",
-    "evoguard",
-    "devguard",
-    "hyperguard",
-    "goldenguard",
-    "ironshield",
-    "venomguard",
-    "silkroadguard",
-];
-
 const EXCLUDED_DLL_PREFIXES: &[&str] = &[
     "d3d",
     "dxgi",
     "vcruntime",
-    "msvc",
+    "msvcp",
+    "msvcr",
+    "ucrtbase",
+    "concrt",
+    "vccorlib",
+    "api-ms-win-",
+    "gfxfilemanager",
     "webview2",
-    "gfx",
+    "for_launcher",
+    "for_replacer",
     "dbghelp",
     "fmod",
     "bass",
@@ -255,7 +242,8 @@ fn is_direct_client_candidate(path: &Path) -> bool {
         .any(|prefix| stem.starts_with(prefix))
 }
 
-/// Discovers known Silkroad guard DLLs (such as `MaxiGuard.dll`) in deterministic order.
+/// Discovers native 32-bit server DLLs (e.g. `MaxiGuard.dll`, `GoldenLib.dll`) in `target_dir`,
+/// excluding known system/runtime/launcher-only DLLs.
 pub fn discover_guard_dlls(target_dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(target_dir) else {
         return Vec::new();
@@ -273,8 +261,9 @@ pub fn discover_guard_dlls(target_dir: &Path) -> Vec<PathBuf> {
         }
 
         let name = entry.file_name().to_string_lossy().into_owned();
-        if is_guard_dll_name(&name) {
-            matched.push((name.to_ascii_lowercase(), entry.path()));
+        let path = entry.path();
+        if is_injectable_dll_name(&name) && is_pe32_dll(&path) {
+            matched.push((name.to_ascii_lowercase(), path));
         }
     }
 
@@ -282,24 +271,16 @@ pub fn discover_guard_dlls(target_dir: &Path) -> Vec<PathBuf> {
     matched.into_iter().map(|(_, p)| p).collect()
 }
 
-/// Returns true if a filename matches common Silkroad private-server guard/anti-cheat DLL names.
-pub fn is_guard_dll_name(file_name: &str) -> bool {
+/// Returns `true` if a `.dll` filename is not a known system, runtime, or launcher-only library.
+pub fn is_injectable_dll_name(file_name: &str) -> bool {
     let lower = file_name.to_ascii_lowercase();
     let Some(stem) = lower.strip_suffix(".dll") else {
         return false;
     };
-    if stem.is_empty()
-        || EXCLUDED_DLL_PREFIXES
+    !stem.is_empty()
+        && !EXCLUDED_DLL_PREFIXES
             .iter()
             .any(|prefix| stem.starts_with(prefix))
-    {
-        return false;
-    }
-
-    if KNOWN_GUARD_STEMS.contains(&stem) {
-        return true;
-    }
-    stem.ends_with("guard") || stem.ends_with("shield") || stem.ends_with("anticheat")
 }
 
 /// Resolves `sro-injector.exe` using env overrides, executable-relative layouts, XDG dirs, and `PATH`.
@@ -426,28 +407,50 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn minimal_pe_dll(is_64bit: bool) -> Vec<u8> {
+        let mut buf = vec![0u8; 128];
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[0x3C..0x40].copy_from_slice(&64u32.to_le_bytes());
+        buf[64..68].copy_from_slice(b"PE\0\0");
+        let machine: u16 = if is_64bit { 0x8664 } else { 0x014C };
+        buf[68..70].copy_from_slice(&machine.to_le_bytes());
+        buf[84..86].copy_from_slice(&2u16.to_le_bytes()); // SizeOfOptionalHeader
+        buf[86..88].copy_from_slice(&0x2000u16.to_le_bytes()); // IMAGE_FILE_DLL
+        let magic: u16 = if is_64bit { 0x020B } else { 0x010B };
+        buf[88..90].copy_from_slice(&magic.to_le_bytes());
+        buf
+    }
+
     #[test]
-    fn discovers_guard_dlls_and_ignores_runtime_libraries() {
+    fn discovers_native_32bit_server_dlls_and_ignores_runtime_and_64bit_libraries() {
         let dir = create_temp_dir("discover_dlls");
+        let pe32 = minimal_pe_dll(false);
+        let pe64 = minimal_pe_dll(true);
+
         for name in [
             "MaxiGuard.dll",
-            "CustomGuard.dll",
+            "GoldenLib.dll",
             "d3d9.dll",
             "d3dx9_43.dll",
             "GFXFileManager.dll",
             "vcruntime140.dll",
+            "msvcp140.dll",
             "WebView2Loader.dll",
+            "for_launcher.dll",
+            "for_replacer.dll",
             "fmod.dll",
         ] {
-            fs::write(dir.join(name), b"").unwrap();
+            fs::write(dir.join(name), &pe32).unwrap();
         }
+        fs::write(dir.join("Native64Only.dll"), &pe64).unwrap();
+        fs::write(dir.join("Corrupt.dll"), b"not a pe").unwrap();
 
         let dlls = discover_guard_dlls(&dir);
         let names: Vec<String> = dlls
             .iter()
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(names, vec!["CustomGuard.dll", "MaxiGuard.dll"]);
+        assert_eq!(names, vec!["GoldenLib.dll", "MaxiGuard.dll"]);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -477,7 +480,7 @@ mod tests {
         let fake_injector = dir.join("sro-injector.exe");
         fs::write(&launcher, b"").unwrap();
         fs::write(&client, b"").unwrap();
-        fs::write(&guard, b"").unwrap();
+        fs::write(&guard, minimal_pe_dll(false)).unwrap();
         fs::write(&fake_injector, b"").unwrap();
 
         let mut env = BTreeMap::new();

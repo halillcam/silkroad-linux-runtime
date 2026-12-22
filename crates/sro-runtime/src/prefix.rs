@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, ExitStatus};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use tracing::{info, warn};
 
@@ -9,12 +11,15 @@ use crate::dxvk::{
     discover_dxvk_bundle, expand_override_mode_for_registry, install_dxvk_into_prefix,
     DxvkBundle, DxvkConfig, DEFAULT_DLL_OVERRIDES,
 };
+use crate::session::parse_bool_env;
 use crate::RuntimeError;
 
 pub const RUNTIME_DATA_SUBDIR: &str = "silkroad-linux-runtime";
 pub const BASE_PREFIX_NAME: &str = "base-prefix";
 pub const SERVER_PREFIXES_DIR: &str = "prefixes";
 pub const BASE_PREFIX_META_FILE: &str = ".sro-base-prefix.meta";
+pub const WINEBOOT_DLL_OVERRIDES: &str = "mscoree,mshtml=";
+pub const WINEBOOT_TIMEOUT: Duration = Duration::from_secs(45);
 const META_SCHEMA_VERSION: &str = "1";
 const WINETRICKS_PACKAGES: &[&str] = &["d3dx9_43", "vcrun2022"];
 
@@ -221,11 +226,15 @@ pub fn prepare_prefixes(
         warn!("DXVK DLL bundle not found on host; continuing with WINEDLLOVERRIDES and dxvk.conf");
     }
 
-    if allow_wine_tools && is_base_prefix_booted(&layout.base_prefix) {
+    if allow_wine_tools
+        && is_base_prefix_booted(&layout.base_prefix)
+        && parse_bool_env(env, "SRO_ENABLE_WINETRICKS")
+    {
         if let Some(winetricks) = resolve_binary("winetricks", env) {
-            winetricks_applied = install_missing_winetricks(&winetricks, &layout.base_prefix, &mut meta);
+            winetricks_applied =
+                install_missing_winetricks(&winetricks, &layout.base_prefix, &mut meta);
         } else {
-            warn!("winetricks not found in PATH; relying on WINEDLLOVERRIDES and user.reg rules");
+            warn!("SRO_ENABLE_WINETRICKS=1 set but winetricks not found in PATH; continuing");
         }
     }
 
@@ -271,23 +280,63 @@ fn detect_prefix_is_win64(base_prefix: &Path) -> bool {
 }
 
 fn run_wineboot_init(wine_bin: &Path, base_prefix: &Path) -> Result<(), RuntimeError> {
-    info!(prefix = %base_prefix.display(), "initializing shared base prefix via wineboot --init");
-    let status = Command::new(wine_bin)
-        .args(["wineboot", "--init"])
+    info!(
+        prefix = %base_prefix.display(),
+        timeout_secs = WINEBOOT_TIMEOUT.as_secs(),
+        "initializing shared base prefix via wineboot --init"
+    );
+    let mut cmd = Command::new(wine_bin);
+    cmd.args(["wineboot", "--init"])
         .env("WINEPREFIX", base_prefix)
         .env("WINEDEBUG", "-all")
-        .env("DISPLAY", std::env::var_os("DISPLAY").unwrap_or_default())
-        .status()
-        .map_err(|source| RuntimeError::WineToolFailed {
-            tool: wine_bin.display().to_string(),
-            source,
-        })?;
-    if !status.success() {
-        return Err(RuntimeError::PrefixInit(format!(
-            "wineboot --init failed with status {status}"
-        )));
+        .env("WINEDLLOVERRIDES", WINEBOOT_DLL_OVERRIDES)
+        .env("DISPLAY", std::env::var_os("DISPLAY").unwrap_or_default());
+
+    let child = cmd.spawn().map_err(|source| RuntimeError::WineToolFailed {
+        tool: wine_bin.display().to_string(),
+        source,
+    })?;
+
+    match wait_child_with_timeout(child, WINEBOOT_TIMEOUT)? {
+        Some(status) if status.success() => Ok(()),
+        Some(status) => Err(RuntimeError::PrefixInit(format!(
+            "wineboot --init failed with status {status}; consider installing the managed runner via --install-runner"
+        ))),
+        None => {
+            if is_base_prefix_booted(base_prefix) {
+                warn!(
+                    prefix = %base_prefix.display(),
+                    timeout_secs = WINEBOOT_TIMEOUT.as_secs(),
+                    "wineboot --init timed out after creating registry files; continuing"
+                );
+                Ok(())
+            } else {
+                Err(RuntimeError::PrefixInit(format!(
+                    "wineboot --init timed out after {}s; system Wine may be broken — run `sro-runtime --install-runner`",
+                    WINEBOOT_TIMEOUT.as_secs()
+                )))
+            }
+        }
     }
-    Ok(())
+}
+
+/// Waits for `child` up to `timeout`; kills and reaps the child if it exceeds the deadline.
+pub fn wait_child_with_timeout(
+    mut child: Child,
+    timeout: Duration,
+) -> Result<Option<ExitStatus>, RuntimeError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn install_missing_winetricks(
@@ -695,5 +744,18 @@ mod tests {
         assert!(updated.contains("\"d3dx9_43\"=\"native,builtin\""));
         assert!(updated.contains("[Software\\\\Wine\\\\Drivers]"));
         assert!(updated.contains("\"Audio\"=\"pulse\""));
+    }
+
+    #[test]
+    fn wait_child_with_timeout_completes_fast_and_kills_hung_process() {
+        let fast = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+        let fast_status = wait_child_with_timeout(fast, Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        assert!(fast_status.success());
+
+        let slow = Command::new("sh").args(["-c", "sleep 10"]).spawn().unwrap();
+        let timed_out = wait_child_with_timeout(slow, Duration::from_millis(120)).unwrap();
+        assert!(timed_out.is_none());
     }
 }

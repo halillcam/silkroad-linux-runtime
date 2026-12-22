@@ -4,6 +4,8 @@ use std::path::Path;
 
 const DOS_MAGIC: &[u8; 2] = b"MZ";
 const PE_SIGNATURE: &[u8; 4] = b"PE\0\0";
+const IMAGE_FILE_MACHINE_I386: u16 = 0x014C;
+const IMAGE_FILE_DLL: u16 = 0x2000;
 const PE32_MAGIC: u16 = 0x010B;
 const PE32_PLUS_MAGIC: u16 = 0x020B;
 const RT_VERSION: u32 = 16;
@@ -89,6 +91,68 @@ impl SectionHeader {
         }
         u64::from(self.pointer_to_raw_data).checked_add(u64::from(delta))
     }
+}
+
+/// Returns `true` if `path` is a valid 32-bit x86 Windows DLL (`PE32` + `IMAGE_FILE_DLL`).
+pub fn is_pe32_dll(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    let file_len = meta.len();
+
+    let Some(dos_header) = read_bytes(&mut file, file_len, 0, 64) else {
+        return false;
+    };
+    if &dos_header[0..2] != DOS_MAGIC {
+        return false;
+    }
+    let Some(lfanew) = read_u32_le(&dos_header, 0x3C) else {
+        return false;
+    };
+    let e_lfanew = u64::from(lfanew);
+    if e_lfanew < 64 {
+        return false;
+    }
+
+    let Some(pe_sig) = read_bytes(&mut file, file_len, e_lfanew, 4) else {
+        return false;
+    };
+    if pe_sig.as_slice() != PE_SIGNATURE {
+        return false;
+    }
+
+    let Some(coff_off) = e_lfanew.checked_add(4) else {
+        return false;
+    };
+    let Some(coff) = read_bytes(&mut file, file_len, coff_off, 20) else {
+        return false;
+    };
+    let Some(machine) = read_u16_le(&coff, 0) else {
+        return false;
+    };
+    let Some(size_of_opt_header) = read_u16_le(&coff, 16) else {
+        return false;
+    };
+    let Some(characteristics) = read_u16_le(&coff, 18) else {
+        return false;
+    };
+    if machine != IMAGE_FILE_MACHINE_I386
+        || (characteristics & IMAGE_FILE_DLL) == 0
+        || size_of_opt_header < 2
+    {
+        return false;
+    }
+
+    let Some(opt_off) = coff_off.checked_add(20) else {
+        return false;
+    };
+    let Some(magic_bytes) = read_bytes(&mut file, file_len, opt_off, 2) else {
+        return false;
+    };
+    read_u16_le(&magic_bytes, 0) == Some(PE32_MAGIC)
 }
 
 /// Reads bounded `VS_VERSION_INFO` metadata from a PE32/PE32+ file without loading the full binary.
@@ -561,5 +625,36 @@ pub(crate) mod tests {
         fs::write(&path, b"MZ\x00\x00").unwrap();
         assert_eq!(read_pe_version_info(&path), None);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn distinguishes_pe32_dll_from_pe64_and_exe() {
+        let mut pe32_dll = vec![0u8; 128];
+        pe32_dll[0..2].copy_from_slice(b"MZ");
+        pe32_dll[0x3C..0x40].copy_from_slice(&64u32.to_le_bytes());
+        pe32_dll[64..68].copy_from_slice(b"PE\0\0");
+        pe32_dll[68..70].copy_from_slice(&IMAGE_FILE_MACHINE_I386.to_le_bytes());
+        pe32_dll[84..86].copy_from_slice(&2u16.to_le_bytes());
+        pe32_dll[86..88].copy_from_slice(&IMAGE_FILE_DLL.to_le_bytes());
+        pe32_dll[88..90].copy_from_slice(&PE32_MAGIC.to_le_bytes());
+
+        let dll_path = unique_temp_file("valid32.dll");
+        fs::write(&dll_path, &pe32_dll).unwrap();
+        assert!(is_pe32_dll(&dll_path));
+
+        // Clear IMAGE_FILE_DLL flag -> EXE, not DLL.
+        let mut pe32_exe = pe32_dll.clone();
+        pe32_exe[86..88].copy_from_slice(&0x0002u16.to_le_bytes());
+        fs::write(&dll_path, &pe32_exe).unwrap();
+        assert!(!is_pe32_dll(&dll_path));
+
+        // PE32+ (64-bit) DLL must return false.
+        let mut pe64_dll = pe32_dll;
+        pe64_dll[68..70].copy_from_slice(&0x8664u16.to_le_bytes());
+        pe64_dll[88..90].copy_from_slice(&PE32_PLUS_MAGIC.to_le_bytes());
+        fs::write(&dll_path, &pe64_dll).unwrap();
+        assert!(!is_pe32_dll(&dll_path));
+
+        let _ = fs::remove_file(&dll_path);
     }
 }
