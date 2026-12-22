@@ -43,3 +43,6 @@ wine target/i686-pc-windows-gnu/debug/sro-injector.exe --version
 3. Multi-client/clientless and bots share same `wineserver`?
 4. Universal Linux standards used (no hardcoded distro paths)?
 5. Complete unit tests passing?
+
+## Git Release Workflow
+- After phase complete and all tests pass (`cargo test --workspace`, `clippy` 0 warnings), auto-commit changes with clear Conventional Commit message (`git commit`) and push (`git push origin main`) to GitHub repo.

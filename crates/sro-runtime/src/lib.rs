@@ -1,7 +1,9 @@
 pub mod dxvk;
 pub mod gpu;
+pub mod injector;
 pub mod prefix;
 pub mod provisioner;
+pub mod session;
 pub mod splash;
 
 use std::collections::BTreeMap;
@@ -16,8 +18,18 @@ use tracing::{info, warn};
 
 use crate::dxvk::{discover_dxvk_bundle, merge_dll_overrides, DxvkConfig, DEFAULT_DLL_OVERRIDES};
 use crate::gpu::{build_gpu_env, detect_gpus, GpuReport};
+use crate::injector::{
+    build_injection_plan, build_injector_args, DirectClientRequest, InjectionPlan,
+};
 use crate::prefix::{prepare_prefixes, PrefixLayout, PrefixPrepReport};
-use crate::provisioner::{ensure_dxvk, ensure_wine_runner, ProvisionPaths, ResolvedWine};
+use crate::provisioner::{ensure_dxvk, ensure_wine_runner, ProvisionPaths, ResolvedWine, WineSource};
+use crate::session::{
+    apply_session_and_resource_env, current_unix_secs, decide_session_bridge,
+    dxvk_conf_path_for_mode, dxvk_config_for_mode, inspect_sessions, load_and_prune_sessions,
+    normalize_virtual_desktop, parse_bool_env, register_session, resolve_wineserver_binary,
+    sessions_dir_from_data_root, update_session_child_pid, SessionEnvContext, SessionRecord,
+    SESSION_SCHEMA_VERSION,
+};
 use crate::splash::{SplashClient, SplashProgressReporter};
 
 #[derive(Debug, Error)]
@@ -39,6 +51,15 @@ pub enum RuntimeError {
 
     #[error("system wine binary not found in PATH")]
     WineNotFound,
+
+    #[error("could not locate Silkroad client executable (sro_client.exe / *Client.exe) in {0}")]
+    ClientExecutableNotFound(PathBuf),
+
+    #[error("sro-injector.exe not found; build target i686-pc-windows-gnu or set SRO_INJECTOR_PATH")]
+    InjectorNotFound,
+
+    #[error("invalid virtual desktop dimensions: {0} (expected WxH, minimum 320x240)")]
+    InvalidVirtualDesktop(String),
 
     #[error("prefix initialization failed: {0}")]
     PrefixInit(String),
@@ -89,7 +110,22 @@ pub enum RuntimeCommand {
         install_runner: bool,
         install_dxvk: bool,
         no_splash: bool,
+        direct_client: bool,
+        client_override: Option<PathBuf>,
+        client_args: Option<String>,
+        dll_overrides: Vec<PathBuf>,
+        clientless: bool,
+        virtual_desktop: Option<String>,
     },
+}
+
+/// Optional launch controls for direct-client injection, clientless throttling, and session pruning.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LaunchOptions {
+    pub direct_client: DirectClientRequest,
+    pub clientless: bool,
+    pub virtual_desktop: Option<String>,
+    pub prune_stale_sessions: bool,
 }
 
 /// Complete launch specification prepared before mutating prefixes or spawning Wine.
@@ -100,10 +136,20 @@ pub struct LaunchPlan {
     pub target_dir: PathBuf,
     pub args: Vec<OsString>,
     pub wine: Option<ResolvedWine>,
+    pub wineserver: Option<PathBuf>,
     pub gpu: GpuReport,
     pub dxvk_config: DxvkConfig,
+    pub dxvk_conf_target_path: PathBuf,
     pub dxvk_bundle: Option<PathBuf>,
     pub layout: PrefixLayout,
+    pub sessions_dir: PathBuf,
+    pub pruned_sessions: usize,
+    pub attached_session: Option<SessionRecord>,
+    pub multi_session: bool,
+    pub sync_inherited: bool,
+    pub clientless: bool,
+    pub virtual_desktop: Option<String>,
+    pub injection: Option<InjectionPlan>,
     pub env: BTreeMap<String, String>,
 }
 
@@ -144,6 +190,57 @@ impl LaunchPlan {
             lines.push("gpu_selected=none".to_string());
         }
         lines.push(format!("sync_mode={}", self.gpu.sync_mode.as_str()));
+        lines.push(format!("sync_inherited={}", self.sync_inherited));
+        lines.push(format!("multi_session={}", self.multi_session));
+        lines.push(format!("clientless={}", self.clientless));
+        lines.push(format!(
+            "virtual_desktop={}",
+            self.virtual_desktop.as_deref().unwrap_or("none")
+        ));
+        lines.push(format!(
+            "wineserver={}",
+            self.wineserver
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "not-found".to_string())
+        ));
+        lines.push(format!("sessions_dir={}", self.sessions_dir.display()));
+        lines.push(format!("pruned_sessions={}", self.pruned_sessions));
+        if let Some(session) = &self.attached_session {
+            lines.push(format!("attached_session_pid={}", session.pid));
+            lines.push(format!(
+                "attached_session_prefix={}",
+                session.wineprefix.display()
+            ));
+        } else {
+            lines.push("attached_session_pid=none".to_string());
+        }
+        if let Some(inj) = &self.injection {
+            lines.push("direct_client=true".to_string());
+            lines.push(format!(
+                "injector_binary={}",
+                inj.injector_binary
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "missing".to_string())
+            ));
+            lines.push(format!("client_exe={}", inj.client_exe.display()));
+            lines.push(format!("client_args={}", inj.client_args));
+            lines.push(format!(
+                "guard_dlls={}",
+                if inj.guard_dlls.is_empty() {
+                    "none".to_string()
+                } else {
+                    inj.guard_dlls
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                }
+            ));
+        } else {
+            lines.push("direct_client=false".to_string());
+        }
         lines.push(format!("base_prefix={}", self.layout.base_prefix.display()));
         lines.push(format!(
             "server_prefix={}",
@@ -159,7 +256,7 @@ impl LaunchPlan {
         ));
         lines.push(format!(
             "dxvk_conf_path={}",
-            self.layout.dxvk_conf_path.display()
+            self.dxvk_conf_target_path.display()
         ));
 
         if let Some(prep) = prep {
@@ -216,11 +313,39 @@ where
     let mut install_runner = false;
     let mut install_dxvk = false;
     let mut no_splash = false;
+    let mut direct_client = false;
+    let mut client_override: Option<PathBuf> = None;
+    let mut client_args: Option<String> = None;
+    let mut dll_overrides: Vec<PathBuf> = Vec::new();
+    let mut clientless = false;
+    let mut virtual_desktop: Option<String> = None;
     let mut target: Option<PathBuf> = None;
     let mut passthrough_args = Vec::new();
 
     while let Some(raw) = iter.next() {
-        match raw.to_str() {
+        let raw_str = raw.to_str();
+        if target.is_none() {
+            if let Some(val) = raw_str.and_then(|s| s.strip_prefix("--client=")) {
+                client_override = Some(PathBuf::from(val));
+                direct_client = true;
+                continue;
+            }
+            if let Some(val) = raw_str.and_then(|s| s.strip_prefix("--client-args=")) {
+                client_args = Some(val.to_string());
+                continue;
+            }
+            if let Some(val) = raw_str.and_then(|s| s.strip_prefix("--dll=")) {
+                dll_overrides.push(PathBuf::from(val));
+                direct_client = true;
+                continue;
+            }
+            if let Some(val) = raw_str.and_then(|s| s.strip_prefix("--virtual-desktop=")) {
+                virtual_desktop = Some(validate_virtual_desktop(val)?);
+                continue;
+            }
+        }
+
+        match raw_str {
             Some("--version" | "-V") if target.is_none() => {
                 return Ok(RuntimeCommand::Version);
             }
@@ -242,6 +367,38 @@ where
             }
             Some("--no-splash") if target.is_none() => {
                 no_splash = true;
+            }
+            Some("--direct-client") if target.is_none() => {
+                direct_client = true;
+            }
+            Some("--client") if target.is_none() => {
+                let value = iter
+                    .next()
+                    .ok_or(RuntimeError::MissingArgumentValue("--client"))?;
+                client_override = Some(PathBuf::from(value));
+                direct_client = true;
+            }
+            Some("--client-args") if target.is_none() => {
+                let value = iter
+                    .next()
+                    .ok_or(RuntimeError::MissingArgumentValue("--client-args"))?;
+                client_args = Some(value.to_string_lossy().into_owned());
+            }
+            Some("--dll") if target.is_none() => {
+                let value = iter
+                    .next()
+                    .ok_or(RuntimeError::MissingArgumentValue("--dll"))?;
+                dll_overrides.push(PathBuf::from(value));
+                direct_client = true;
+            }
+            Some("--clientless") if target.is_none() => {
+                clientless = true;
+            }
+            Some("--virtual-desktop") if target.is_none() => {
+                let value = iter
+                    .next()
+                    .ok_or(RuntimeError::MissingArgumentValue("--virtual-desktop"))?;
+                virtual_desktop = Some(validate_virtual_desktop(&value.to_string_lossy())?);
             }
             Some("--kind") if target.is_none() => {
                 let value = iter
@@ -288,6 +445,12 @@ where
             install_runner,
             install_dxvk,
             no_splash,
+            direct_client,
+            client_override,
+            client_args,
+            dll_overrides,
+            clientless,
+            virtual_desktop,
         }),
         None if dry_run => Err(RuntimeError::MissingExecutablePath("--dry-run")),
         None if prepare_only => Err(RuntimeError::MissingExecutablePath("--prepare-only")),
@@ -300,28 +463,122 @@ where
     }
 }
 
-/// Builds a full `LaunchPlan` using host GPU detection, DXVK config, and prefix layout.
+fn validate_virtual_desktop(raw: &str) -> Result<String, RuntimeError> {
+    normalize_virtual_desktop(raw)
+        .ok_or_else(|| RuntimeError::InvalidVirtualDesktop(raw.to_string()))
+}
+
+/// Builds a default `LaunchPlan` without direct-client injection or session pruning.
 pub fn build_launch_plan(
     target: PathBuf,
     args: Vec<OsString>,
     kind_override: Option<TargetKind>,
     host_env: &BTreeMap<String, String>,
 ) -> Result<LaunchPlan, RuntimeError> {
-    let kind = resolve_target_kind(&target, kind_override)?;
-    let gpu = detect_gpus();
-    let dxvk_config = DxvkConfig::for_host();
-    let layout = PrefixLayout::from_env_for_target(host_env, &target)?;
-    let provision_paths = ProvisionPaths::from_data_root(layout.data_root.clone());
-    let home_dir = host_env.get("HOME").map(PathBuf::from);
-    let dxvk_bundle = discover_dxvk_bundle(host_env, home_dir.as_deref()).map(|b| b.root);
-    let wine = crate::provisioner::resolve_wine_runner(&provision_paths, host_env);
+    build_launch_plan_with_options(target, args, kind_override, host_env, &LaunchOptions::default())
+}
 
-    let env = assemble_launch_env(&gpu, &layout, host_env);
+/// Builds a full `LaunchPlan` including session bridging, clientless throttling, and DLL injection.
+pub fn build_launch_plan_with_options(
+    target: PathBuf,
+    args: Vec<OsString>,
+    kind_override: Option<TargetKind>,
+    host_env: &BTreeMap<String, String>,
+    options: &LaunchOptions,
+) -> Result<LaunchPlan, RuntimeError> {
+    let kind = resolve_target_kind(&target, kind_override)?;
     let target_dir = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
+    let mut gpu = detect_gpus();
+    let base_dxvk_config = DxvkConfig::for_host();
+    let mut layout = PrefixLayout::from_env_for_target(host_env, &target)?;
+    let provision_paths = ProvisionPaths::from_data_root(layout.data_root.clone());
+    let home_dir = host_env.get("HOME").map(PathBuf::from);
+    let dxvk_bundle = discover_dxvk_bundle(host_env, home_dir.as_deref()).map(|b| b.root);
+    let mut wine = crate::provisioner::resolve_wine_runner(&provision_paths, host_env);
+
+    let sessions_dir = sessions_dir_from_data_root(&layout.data_root);
+    let session_snap = if options.prune_stale_sessions {
+        load_and_prune_sessions(&sessions_dir)?
+    } else {
+        inspect_sessions(&sessions_dir)
+    };
+    let bridge = decide_session_bridge(kind, &target_dir, &layout.server_id, &session_snap.active);
+
+    let mut wineserver = resolve_wineserver_binary(
+        wine.as_ref().map(|w| w.binary.as_path()),
+        host_env,
+    );
+    if let Some(attached) = &bridge.attached_session {
+        layout.server_id = attached.server_id.clone();
+        layout.server_prefix = attached.wineprefix.clone();
+        layout.dxvk_conf_path = attached.wineprefix.join("dxvk.conf");
+        layout.dxvk_cache_dir = attached.wineprefix.join("dxvk-cache");
+        gpu.sync_mode = attached.sync_mode;
+
+        if let Some(attached_wine) = &attached.wine_bin {
+            if attached_wine.is_file() {
+                let source = if attached_wine.starts_with(provision_paths.runners_dir()) {
+                    WineSource::Managed
+                } else {
+                    WineSource::System
+                };
+                wine = Some(ResolvedWine {
+                    binary: attached_wine.clone(),
+                    source,
+                    root: None,
+                });
+            }
+        }
+        if attached.wineserver.is_some() {
+            wineserver = attached.wineserver.clone();
+        }
+    }
+
+    let clientless = options.clientless || parse_bool_env(host_env, "SRO_CLIENTLESS");
+    let virtual_desktop = match &options.virtual_desktop {
+        Some(v) => Some(validate_virtual_desktop(v)?),
+        None => host_env
+            .get("SRO_VIRTUAL_DESKTOP")
+            .filter(|v| !v.trim().is_empty())
+            .map(|v| validate_virtual_desktop(v))
+            .transpose()?,
+    };
+
+    let dxvk_config = dxvk_config_for_mode(&base_dxvk_config, clientless, bridge.multi_session, kind);
+    let dxvk_conf_target_path = dxvk_conf_path_for_mode(
+        &layout.server_prefix,
+        &layout.dxvk_conf_path,
+        clientless,
+        bridge.multi_session,
+        kind,
+    );
+
+    let mut env = assemble_launch_env(&gpu, &layout, host_env);
+    apply_session_and_resource_env(
+        &mut env,
+        host_env,
+        &SessionEnvContext {
+            kind,
+            attached_session: bridge.attached_session.as_ref(),
+            wineserver: wineserver.as_deref(),
+            clientless,
+            multi_session: bridge.multi_session,
+            dxvk_conf_target_path: &dxvk_conf_target_path,
+        },
+    );
+
+    let injection = build_injection_plan(
+        kind,
+        &target,
+        &target_dir,
+        &layout.data_root,
+        &options.direct_client,
+        host_env,
+    )?;
 
     Ok(LaunchPlan {
         kind,
@@ -329,10 +586,20 @@ pub fn build_launch_plan(
         target_dir,
         args,
         wine,
+        wineserver,
         gpu,
         dxvk_config,
+        dxvk_conf_target_path,
         dxvk_bundle,
         layout,
+        sessions_dir,
+        pruned_sessions: session_snap.pruned_count,
+        attached_session: bridge.attached_session,
+        multi_session: bridge.multi_session,
+        sync_inherited: bridge.sync_inherited,
+        clientless,
+        virtual_desktop,
+        injection,
         env,
     })
 }
@@ -401,12 +668,28 @@ pub fn assemble_launch_env(
     env
 }
 
-/// Builds the final Wine command preserving target and game arguments verbatim.
+/// Builds the final Wine command preserving target, injector, virtual desktop, and game arguments.
 pub fn build_game_command(plan: &LaunchPlan, wine_bin: &Path) -> Command {
     let mut cmd = Command::new(wine_bin);
     cmd.current_dir(&plan.target_dir);
-    cmd.arg(&plan.target);
-    cmd.args(&plan.args);
+    if let Some(res) = &plan.virtual_desktop {
+        if plan.kind == TargetKind::SilkroadClient {
+            cmd.arg("explorer");
+            cmd.arg(format!("/desktop=SRO_Clientless,{res}"));
+        }
+    }
+    if let Some(inj) = &plan.injection {
+        if let Some(injector_bin) = &inj.injector_binary {
+            cmd.arg(injector_bin);
+            cmd.args(build_injector_args(inj));
+        } else {
+            cmd.arg(&plan.target);
+            cmd.args(&plan.args);
+        }
+    } else {
+        cmd.arg(&plan.target);
+        cmd.args(&plan.args);
+    }
     cmd.envs(&plan.env);
     cmd
 }
@@ -490,9 +773,27 @@ where
             install_runner,
             install_dxvk,
             no_splash,
+            direct_client,
+            client_override,
+            client_args,
+            dll_overrides,
+            clientless,
+            virtual_desktop,
         } => {
             let host_env = collect_host_env();
-            let mut plan = build_launch_plan(target, args, kind_override, &host_env)?;
+            let options = LaunchOptions {
+                direct_client: DirectClientRequest {
+                    enabled: direct_client,
+                    client_override,
+                    client_args,
+                    dll_overrides,
+                },
+                clientless,
+                virtual_desktop,
+                prune_stale_sessions: !dry_run,
+            };
+            let mut plan =
+                build_launch_plan_with_options(target, args, kind_override, &host_env, &options)?;
 
             info!(
                 component = Component::Runtime.as_str(),
@@ -506,6 +807,10 @@ where
                     .map(|g| g.display_name())
                     .unwrap_or_else(|| "none".to_string()),
                 server_prefix = %plan.layout.server_prefix.display(),
+                attached_session = ?plan.attached_session.as_ref().map(|s| s.pid),
+                direct_client = plan.injection.is_some(),
+                clientless = plan.clientless,
+                multi_session = plan.multi_session,
                 dry_run,
                 prepare_only,
                 "prepared Silkroad launch plan"
@@ -550,14 +855,29 @@ where
                     None,
                 );
                 let mut reporter = SplashProgressReporter::new(&mut splash);
-                let resolved =
-                    match ensure_wine_runner(&provision_paths, &host_env, install_runner, &mut reporter) {
-                        Ok(r) => r,
-                        Err(err) => {
-                            splash.fail(err.to_string());
-                            return Err(err.into());
+                let resolved = match ensure_wine_runner(
+                    &provision_paths,
+                    &host_env,
+                    install_runner,
+                    &mut reporter,
+                ) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        splash.fail(err.to_string());
+                        return Err(err.into());
+                    }
+                };
+                if plan.attached_session.is_none() {
+                    plan.wineserver = resolve_wineserver_binary(Some(&resolved.binary), &host_env);
+                    if let Some(ws) = &plan.wineserver {
+                        if !host_env.contains_key("WINESERVER") {
+                            plan.env.insert(
+                                "WINESERVER".to_string(),
+                                ws.to_string_lossy().into_owned(),
+                            );
                         }
-                    };
+                    }
+                }
                 plan.wine = Some(resolved);
             }
 
@@ -576,30 +896,64 @@ where
                 }
             }
 
-            splash.progress(
-                "prefix",
-                Some(80),
-                "Preparing Wine prefix and dxvk.conf...",
-                Some("d3d9=n,b · GPL enabled".to_string()),
-            );
-            let wine_bin_ref = plan.wine.as_ref().map(|w| w.binary.as_path());
-            let prep = match prepare_prefixes(
-                &plan.layout,
-                &plan.dxvk_config,
-                &host_env,
-                wine_bin_ref,
-                !prepare_only,
-            ) {
-                Ok(p) => p,
-                Err(err) => {
-                    splash.fail(err.to_string());
-                    return Err(err.into());
+            let prep = if plan.attached_session.is_some() && plan.kind == TargetKind::SilkroadBot {
+                splash.progress(
+                    "session",
+                    Some(80),
+                    "Joining active Silkroad wineserver session...",
+                    Some(plan.layout.server_prefix.display().to_string()),
+                );
+                std::fs::create_dir_all(&plan.layout.dxvk_cache_dir)?;
+                let dxvk_conf_updated = plan.dxvk_config.write_to(&plan.dxvk_conf_target_path)?;
+                PrefixPrepReport {
+                    base_prefix_initialized: false,
+                    dxvk_bundle: plan.dxvk_bundle.clone(),
+                    dxvk_dlls_installed: 0,
+                    winetricks_applied: Vec::new(),
+                    server_prefix_created: false,
+                    dxvk_conf_updated,
+                    registry_overrides_updated: false,
                 }
+            } else {
+                splash.progress(
+                    "prefix",
+                    Some(80),
+                    "Preparing Wine prefix and dxvk.conf...",
+                    Some("d3d9=n,b · GPL enabled".to_string()),
+                );
+                let wine_bin_ref = plan.wine.as_ref().map(|w| w.binary.as_path());
+                let mut prep = match prepare_prefixes(
+                    &plan.layout,
+                    &plan.dxvk_config,
+                    &host_env,
+                    wine_bin_ref,
+                    !prepare_only,
+                ) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        splash.fail(err.to_string());
+                        return Err(err.into());
+                    }
+                };
+                if plan.dxvk_conf_target_path != plan.layout.dxvk_conf_path {
+                    prep.dxvk_conf_updated |=
+                        plan.dxvk_config.write_to(&plan.dxvk_conf_target_path)?;
+                }
+                prep
             };
 
             if prepare_only {
                 splash.finish(Some("Environment ready".to_string()));
                 return Ok(plan.format_summary("prepare-only", Some(&prep)));
+            }
+
+            if plan
+                .injection
+                .as_ref()
+                .is_some_and(|inj| inj.injector_binary.is_none())
+            {
+                splash.fail(RuntimeError::InjectorNotFound.to_string());
+                return Err(RuntimeError::InjectorNotFound.into());
             }
 
             let wine_bin = match plan.wine.as_ref().map(|w| w.binary.as_path()) {
@@ -614,8 +968,10 @@ where
             }
 
             let exe_label = plan
-                .target
-                .file_name()
+                .injection
+                .as_ref()
+                .and_then(|inj| inj.client_exe.file_name())
+                .or_else(|| plan.target.file_name())
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "Silkroad.exe".to_string());
             splash.progress(
@@ -625,9 +981,29 @@ where
                 Some(format!("Wine: {}", wine_bin.display())),
             );
 
+            let mut session_record = SessionRecord {
+                version: SESSION_SCHEMA_VERSION.to_string(),
+                pid: std::process::id(),
+                child_pid: None,
+                kind: plan.kind,
+                server_id: plan.layout.server_id.clone(),
+                target: plan.target.clone(),
+                target_dir: plan.target_dir.clone(),
+                wineprefix: plan.layout.server_prefix.clone(),
+                wineserver: plan.wineserver.clone(),
+                wine_bin: Some(wine_bin.to_path_buf()),
+                sync_mode: plan.gpu.sync_mode,
+                winefsync: plan.env.get("WINEFSYNC").map(String::as_str) == Some("1"),
+                wineesync: plan.env.get("WINEESYNC").map(String::as_str) == Some("1"),
+                clientless: plan.clientless,
+                started_at_secs: current_unix_secs(),
+            };
+            let mut session_guard = register_session(&plan.sessions_dir, &session_record)?;
+
             let mut child = match build_game_command(&plan, wine_bin).spawn() {
                 Ok(child) => child,
                 Err(source) => {
+                    session_guard.cleanup();
                     let err = RuntimeError::SpawnFailed {
                         wine: wine_bin.to_path_buf(),
                         source,
@@ -636,6 +1012,7 @@ where
                     return Err(err.into());
                 }
             };
+            let _ = update_session_child_pid(&session_guard, &mut session_record, child.id());
 
             // Close and reap `sro-splash` immediately once the game process starts (0 MB resident UI).
             splash.finish(Some("Game launched".to_string()));
@@ -648,6 +1025,7 @@ where
 
             // Blocks inside kernel waitpid(2) with zero polling or background CPU usage.
             let status = child.wait()?;
+            session_guard.cleanup();
             if !status.success() {
                 let code = status.code().unwrap_or(1);
                 return Err(RuntimeError::GameExitedNonZero(code).into());
@@ -704,6 +1082,48 @@ mod tests {
                 install_runner: false,
                 install_dxvk: false,
                 no_splash: false,
+                direct_client: false,
+                client_override: None,
+                client_args: None,
+                dll_overrides: Vec::new(),
+                clientless: false,
+                virtual_desktop: None,
+            }
+        );
+
+        let direct = parse_args([
+            "--direct-client",
+            "--client-args",
+            "0 /22 1 0",
+            "--dll",
+            "/games/sro/MaxiGuard.dll",
+            "--dll=/games/sro/CustomGuard.dll",
+            "--clientless",
+            "--virtual-desktop",
+            "640x480",
+            "/games/sro/Silkroad.exe",
+        ])
+        .unwrap();
+        assert_eq!(
+            direct,
+            RuntimeCommand::Launch {
+                target: PathBuf::from("/games/sro/Silkroad.exe"),
+                args: Vec::new(),
+                kind_override: None,
+                dry_run: false,
+                prepare_only: false,
+                install_runner: false,
+                install_dxvk: false,
+                no_splash: false,
+                direct_client: true,
+                client_override: None,
+                client_args: Some("0 /22 1 0".to_string()),
+                dll_overrides: vec![
+                    PathBuf::from("/games/sro/MaxiGuard.dll"),
+                    PathBuf::from("/games/sro/CustomGuard.dll"),
+                ],
+                clientless: true,
+                virtual_desktop: Some("640x480".to_string()),
             }
         );
 
@@ -848,10 +1268,20 @@ mod tests {
                 source: crate::provisioner::WineSource::System,
                 root: None,
             }),
+            wineserver: Some(PathBuf::from("/usr/bin/wineserver")),
             gpu,
             dxvk_config: DxvkConfig::for_cpu_cores(4),
+            dxvk_conf_target_path: PathBuf::from("/tmp/sro-data/prefixes/golden/dxvk.conf"),
             dxvk_bundle: None,
             layout,
+            sessions_dir: PathBuf::from("/tmp/sro-data/sessions"),
+            pruned_sessions: 0,
+            attached_session: None,
+            multi_session: false,
+            sync_inherited: false,
+            clientless: false,
+            virtual_desktop: None,
+            injection: None,
             env: BTreeMap::new(),
         };
 
@@ -866,5 +1296,154 @@ mod tests {
                 OsStr::new("two words"),
             ]
         );
+    }
+
+    #[test]
+    fn direct_client_plan_and_command_invoke_sro_injector_with_guard_dlls() {
+        let root = create_temp_dir("direct_client");
+        let game_dir = root.join("Golden Online");
+        let data_dir = root.join("xdg");
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let launcher = game_dir.join("Silkroad.exe");
+        let client = game_dir.join("GoldenClient.exe");
+        let guard = game_dir.join("MaxiGuard.dll");
+        let injector_bin = root.join("sro-injector.exe");
+        fs::write(&launcher, b"stub").unwrap();
+        fs::write(&client, b"stub").unwrap();
+        fs::write(&guard, b"stub").unwrap();
+        fs::write(game_dir.join("Media.pk2"), b"").unwrap();
+        fs::write(game_dir.join("Data.pk2"), b"").unwrap();
+        fs::write(&injector_bin, b"stub").unwrap();
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "XDG_DATA_HOME".to_string(),
+            data_dir.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "SRO_INJECTOR_PATH".to_string(),
+            injector_bin.to_string_lossy().into_owned(),
+        );
+
+        let options = LaunchOptions {
+            direct_client: DirectClientRequest {
+                enabled: true,
+                ..Default::default()
+            },
+            clientless: true,
+            virtual_desktop: Some("640x480".to_string()),
+            prune_stale_sessions: false,
+        };
+        let plan =
+            build_launch_plan_with_options(launcher, Vec::new(), None, &env, &options).unwrap();
+
+        assert!(plan.clientless);
+        assert_eq!(plan.dxvk_config.num_compiler_threads, 1);
+        assert_eq!(
+            plan.env.get("DXVK_FRAME_RATE").map(String::as_str),
+            Some("15")
+        );
+        let inj = plan.injection.as_ref().unwrap();
+        assert_eq!(inj.client_exe, client);
+        assert_eq!(inj.guard_dlls, vec![guard.clone()]);
+
+        let cmd = build_game_command(&plan, Path::new("/usr/bin/wine"));
+        let args: Vec<&OsStr> = cmd.get_args().collect();
+        assert_eq!(args[0], OsStr::new("explorer"));
+        assert_eq!(args[1], OsStr::new("/desktop=SRO_Clientless,640x480"));
+        assert_eq!(args[2], injector_bin.as_os_str());
+        assert_eq!(args[3], OsStr::new("--client"));
+        assert_eq!(
+            args[4],
+            OsStr::new(&crate::injector::unix_to_wine_path(&client))
+        );
+        assert_eq!(args[5], OsStr::new("--args"));
+        assert_eq!(args[6], OsStr::new("0 /22 0 0"));
+        assert_eq!(args[7], OsStr::new("--dll"));
+        assert_eq!(
+            args[8],
+            OsStr::new(&crate::injector::unix_to_wine_path(&guard))
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bot_launch_plan_bridges_to_active_silkroad_session_and_sync_mode() {
+        let root = create_temp_dir("bot_bridge");
+        let game_dir = root.join("Golden Online");
+        let bot_dir = root.join("mBot");
+        let xdg_dir = root.join("xdg");
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::create_dir_all(&bot_dir).unwrap();
+        fs::create_dir_all(&xdg_dir).unwrap();
+
+        let bot_exe = bot_dir.join("mBotLoader.exe");
+        fs::write(&bot_exe, b"stub").unwrap();
+
+        let sessions_dir = xdg_dir.join("silkroad-linux-runtime/sessions");
+        let active_prefix = xdg_dir.join("silkroad-linux-runtime/prefixes/golden-online-deadbeef");
+        let fake_wine = root.join("wine");
+        let fake_ws = root.join("wineserver");
+        fs::write(&fake_wine, b"#!/bin/sh\n").unwrap();
+        fs::write(&fake_ws, b"#!/bin/sh\n").unwrap();
+
+        let record = SessionRecord {
+            version: SESSION_SCHEMA_VERSION.to_string(),
+            pid: std::process::id(),
+            child_pid: None,
+            kind: TargetKind::SilkroadClient,
+            server_id: "golden-online-deadbeef".to_string(),
+            target: game_dir.join("Silkroad.exe"),
+            target_dir: game_dir,
+            wineprefix: active_prefix.clone(),
+            wineserver: Some(fake_ws.clone()),
+            wine_bin: Some(fake_wine.clone()),
+            sync_mode: WineSyncMode::Esync,
+            winefsync: false,
+            wineesync: true,
+            clientless: false,
+            started_at_secs: current_unix_secs(),
+        };
+        let mut guard = register_session(&sessions_dir, &record).unwrap();
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "XDG_DATA_HOME".to_string(),
+            xdg_dir.to_string_lossy().into_owned(),
+        );
+        let plan = build_launch_plan_with_options(
+            bot_exe,
+            Vec::new(),
+            None,
+            &env,
+            &LaunchOptions::default(),
+        )
+        .unwrap();
+
+        assert_eq!(plan.kind, TargetKind::SilkroadBot);
+        assert!(plan.sync_inherited);
+        assert!(plan.multi_session);
+        assert_eq!(plan.layout.server_prefix, active_prefix);
+        assert_eq!(
+            plan.env.get("WINEPREFIX").map(String::as_str),
+            active_prefix.to_str()
+        );
+        assert_eq!(
+            plan.env.get("WINESERVER").map(String::as_str),
+            fake_ws.to_str()
+        );
+        assert_eq!(plan.env.get("WINEFSYNC").map(String::as_str), Some("0"));
+        assert_eq!(plan.env.get("WINEESYNC").map(String::as_str), Some("1"));
+        assert_eq!(plan.gpu.sync_mode, WineSyncMode::Esync);
+        assert_eq!(
+            plan.wine.as_ref().map(|w| w.binary.as_path()),
+            Some(fake_wine.as_path())
+        );
+
+        guard.cleanup();
+        let _ = fs::remove_dir_all(&root);
     }
 }
