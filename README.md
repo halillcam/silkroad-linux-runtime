@@ -13,7 +13,7 @@ Rust-based plug-and-play Silkroad Online compatibility layer for Linux (Debian, 
 | Guard / Filter | Status | Notes |
 | --- | --- | --- |
 | **KGuardEDGE** | Working | Launches and runs on Linux via Wine + DXVK + `sro-injector` |
-| **MaxiGuard** | Not working | Currently unsupported; fails to run under current Wine/injector path |
+| **MaxiGuard** | Working | Verified on MaxiGuard server (character select + 3D in-game) via custom WoW64 Wine (NVMe `mountmgr.sys` + host ACPI `ntdll` patches), Storage PnP registry, core Windows `.ttf` fonts, and DXVK GPL |
 
 ## Core Features
 
@@ -87,9 +87,9 @@ wine target/i686-pc-windows-gnu/debug/sro-injector.exe --version
 - **Phase 2 (Done)**: `.pk2`/bot detector, `sro-router` Wine fallback, XDG desktop/MIME integration.
 - **Phase 3 & 3.5 (Done)**: GPU detection, shared base prefix, DXVK config, runtime provisioner.
 - **Phase 4 (Done)**: Pure Rust X11 Silkroad splash UI + stdin JSON IPC.
-- **Phase 5 (Done)**: 32-bit Win32 `sro-injector`, shared `wineserver` session & bot bridge, CP1254 Turkish font support.
-- **Phase 6 (Pending)**: Universal packaging (`.deb`, `PKGBUILD`, `.rpm`, AppImage, `install.sh`), GitHub Actions CI/CD, full release docs.
+- **Phase 5 (Done)**: 32-bit Win32 `sro-injector`, shared `wineserver` session & bot bridge, CP1254 Turkish font support, MaxiGuard VM & font crash fix.
+- **Next / Phase 6 (Pending)**: Turkish Q keyboard `ı`/`I` Inventory fix, `sro-launcher` (guard/custom DLL detection, client/bot mode selection, single-`.exe` installer handling, automated MaxiGuard font/disk/ACPI/DXVK prefix setup), universal packaging (`.deb`, `PKGBUILD`, `.rpm`, AppImage, `install.sh`), GitHub Actions CI/CD.
 
 ## License
 
-MIT
+MIT — see [LICENSE](LICENSE).
