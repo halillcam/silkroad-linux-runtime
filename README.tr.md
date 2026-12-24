@@ -134,6 +134,21 @@ Private server’lar birbirinden farklıdır; belirli bir sunucu yine de farklı
 
 Sorun sürüyorsa dağıtımınızı, ekran kartınızı, sunucu adını ve `RUST_LOG=debug` ile aldığınız çıktıyı ekleyerek [issue açın](https://github.com/halillcam/silkroad-linux-runtime/issues).
 
+### ACPI tabloları (MaxiGuard)
+
+MaxiGuard, makinede sanal makine belirtisi arar. Bu yüzden runtime, ana sistemin ACPI tablolarını (`APIC`, `DSDT`, `FACP`, `MCFG`) Wine’a aktarır. Linux bu tabloları yalnızca root’un okumasına izin verir. Tablolar kopyalanana kadar runtime `host ACPI tables require elevated read permission` uyarısını verir, launcher da `ACPI needs sudo bridge` yazar.
+
+Tabloları bir kez kopyalayıp launcher’ı yeniden başlatın:
+
+```bash
+mkdir -p "$HOME/.local/share/silkroad-linux-runtime/acpi"
+sudo install -m 600 -o "$USER" \
+  /sys/firmware/acpi/tables/{APIC,DSDT,FACP,MCFG} \
+  "$HOME/.local/share/silkroad-linux-runtime/acpi/"
+```
+
+Runtime sonraki çalıştırmalarda bu kopyaları kullanır ve kendisi root yetkisi istemez. `XDG_DATA_HOME` tanımlıysa `$HOME/.local/share` yerine onu kullanın. Aygıt yazılımı (BIOS) güncellemesinden sonra veya başka bir makineye geçince adımı tekrarlayın. Dosyalar bu bilgisayarın donanımını tanımladığı için paylaşmayın.
+
 ## Nasıl çalışır
 
 ```mermaid

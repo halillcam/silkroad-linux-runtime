@@ -134,6 +134,21 @@ Private servers differ, so a given server may still behave differently. Requires
 
 Still stuck? [Open an issue](https://github.com/halillcam/silkroad-linux-runtime/issues) with your distribution, GPU, server name and the output of a run with `RUST_LOG=debug`.
 
+### ACPI tables (MaxiGuard)
+
+MaxiGuard inspects the machine for signs of a virtual machine, so the runtime passes the host's ACPI tables (`APIC`, `DSDT`, `FACP`, `MCFG`) through to Wine. Linux lets only root read them. Until they are copied, the runtime logs `host ACPI tables require elevated read permission` and the launcher shows `ACPI needs sudo bridge`.
+
+Copy them once, then restart the launcher:
+
+```bash
+mkdir -p "$HOME/.local/share/silkroad-linux-runtime/acpi"
+sudo install -m 600 -o "$USER" \
+  /sys/firmware/acpi/tables/{APIC,DSDT,FACP,MCFG} \
+  "$HOME/.local/share/silkroad-linux-runtime/acpi/"
+```
+
+The runtime reuses the copies on later runs and never needs root itself. If `XDG_DATA_HOME` is set, use it instead of `$HOME/.local/share`. Repeat the step after a firmware (BIOS) update or when moving to another machine. The files describe this computer's hardware, so do not share them.
+
 ## How it works
 
 ```mermaid
