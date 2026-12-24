@@ -1,138 +1,187 @@
-# sro-linux-runtime
+<div align="center">
 
-[English](README.md) | **Türkçe**
+# Silkroad Linux Runtime
 
-Silkroad Online’ı Linux’ta oynayın. Rust ile yazılmış, Wine ve DXVK kullanan bir uyumluluk katmanı ve yerel launcher.
+**Wine’ı elle kurmakla uğraşmadan Silkroad Online’ı Linux’ta oynayın.**
 
-[Sürümler](https://github.com/halillcam/silkroad-linux-runtime/releases) · [Lisans](LICENSE)
+[![Release](https://img.shields.io/github/v/release/halillcam/silkroad-linux-runtime)](https://github.com/halillcam/silkroad-linux-runtime/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/halillcam/silkroad-linux-runtime/ci.yml?branch=main&label=CI)](https://github.com/halillcam/silkroad-linux-runtime/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+![Platform](https://img.shields.io/badge/platform-Linux%20x86__64-informational)
 
-[Kurulum](#kurulum) · [Oynama](#private-serverda-oynama) · [Guard uyumluluğu](#guard-uyumluluğu) · [Sorun giderme](#sorun-giderme) · [Derleme](#kaynaktan-derleme)
+[English](README.md) · **Türkçe**
+
+<img src="docs/screenshot.png" alt="Linux’ta çalışan yerel Silkroad launcher" width="758">
+
+</div>
+
+Rust ile yazılmış yerel bir launcher ve uyumluluk katmanı. Sunucunuzun `.exe` dosyasını seçip **Start**’a basın; Wine, DXVK, prefix, fontlar ve guard gereksinimleri sizin yerinize hazırlanır.
+
+## Özellikler
+
+- 🎮 **Yerel launcher**, klasik Silkroad görünümüyle. Electron da WebKit de yok.
+- 🛡️ **Guard desteği**: KGuardEDGE ve MaxiGuard.
+- 🔍 **Otomatik algılama**: guard, packer ve kurulum dosyaları tanınır.
+- ⚙️ **Ayar gerektirmez**: her sunucuya ayrı bir Wine prefix’i hazırlanır.
+- 🖥️ **Ekran kartı uyumu**: NVIDIA, AMD ve Intel; hibrit laptoplarda harici kart tercih edilir.
+- 🤖 **Bot dostu**: mBot, phBot ve sBot oyunla aynı Wine oturumunu paylaşır.
 
 ## Kurulum
 
-### Arch Linux (AUR)
+### Arch Linux
 
 ```bash
 yay -S silkroad-linux-runtime-bin
 ```
 
-Hazır ikilileri kurar, hiçbir şey derlenmez. `yay` yerine kendi AUR yardımcınızı kullanabilirsiniz. Paket tarifi [`packaging/arch-bin/PKGBUILD`](packaging/arch-bin/PKGBUILD) dosyasındadır. `multilib` deposu gerekmez.
+Hazır ikililer kurulur; derleme ve `multilib` gerekmez. İstediğiniz AUR yardımcısını kullanabilirsiniz.
 
-### AppImage (tüm dağıtımlar)
+<details>
+<summary><b>Diğer dağıtımlar</b></summary>
+<br>
 
-[Sürümler](https://github.com/halillcam/silkroad-linux-runtime/releases) sayfasından `SilkroadLinuxRuntime-x86_64.AppImage` dosyasını indirin. Wine ve Vulkan sürücüleri kurulu olmalıdır.
+**AppImage**: [Sürümler](https://github.com/halillcam/silkroad-linux-runtime/releases/latest) sayfasından indirin. Wine ve Vulkan sürücüleri kurulu olmalıdır.
 
 ```bash
 chmod +x SilkroadLinuxRuntime-x86_64.AppImage
 ./SilkroadLinuxRuntime-x86_64.AppImage
 ```
 
-### Debian / Ubuntu / Linux Mint
-
-[Sürümler](https://github.com/halillcam/silkroad-linux-runtime/releases) sayfasından `.deb` dosyasını indirip çalıştırın:
+**Debian, Ubuntu, Linux Mint**: [Sürümler](https://github.com/halillcam/silkroad-linux-runtime/releases/latest) sayfasından `.deb` dosyasını indirin.
 
 ```bash
 sudo apt install ./silkroad-linux-runtime_*_amd64.deb
 ```
 
-### Kurulum betiği (apt, pacman, dnf, zypper)
+**Kurulum betiği (apt, pacman, dnf, zypper), bu deponun klonu içinden çalıştırılır:**
 
 ```bash
-./scripts/install.sh --check         # eksikleri gösterir, değişiklik yapmaz
+./scripts/install.sh --check         # eksikleri raporlar
 ./scripts/install.sh --install-deps  # bağımlılıkları ve programı kurar
 ./scripts/install.sh --uninstall     # kaldırır
 ```
 
-İkililer `~/.local/bin` altına, `--system` ile `/usr/local/bin` altına kurulur. Fedora kullanıcıları [`RPM spec`](packaging/rpm/sro-linux-runtime.spec) ile de derleyebilir.
+</details>
 
-## Private server’da oynama
+## Başlarken
 
-1. Sunucunun istemcisini indirin ve arşivi bir klasöre çıkartın; `Media.pk2` ve `Data.pk2` diskte görünmeli.
+1. Sunucunun istemcisini bir klasöre çıkartın; `Media.pk2` ve `Data.pk2` diskte görünmeli.
 2. Uygulama menüsünden **Silkroad Linux Runtime**’ı açın.
-3. **Select .exe** ile `Silkroad.exe`, `sro_client.exe` veya `Setup.exe` seçin.
+3. Alt çubuktaki **Select .exe**’ye basıp `Silkroad.exe`, `sro_client.exe` veya sunucunun `Setup.exe` dosyasını seçin.
 4. **Start**’a basın.
 
-İlk açılışta internet gerekir: yamalı Wine (`wine-sro-custom`) ve DXVK indirilir, ardından prefix hazırlanır. İndirilenler `~/.local/share/silkroad-linux-runtime/` altında tutulur. Wine sürümünü **Option → Runner** menüsünden değiştirebilirsiniz.
+> [!NOTE]
+> İlk açılışta yamalı Wine (yaklaşık 340 MB) ve DXVK indirilir, bu yüzden biraz sürer. Sonraki açılışlarda aynıları kullanılır.
 
-## Guard uyumluluğu
+## Komut satırı
+
+Launcher zorunlu değildir; `sro-runtime` istemciyi doğrudan başlatabilir:
+
+```bash
+sro-runtime /path/to/Silkroad.exe              # başlat
+sro-runtime --dry-run /path/to/Silkroad.exe    # başlatmadan planı göster
+sro-runtime --provision                        # yalnız Wine ve DXVK indir
+sro-runtime --runner system /path/to/Silkroad.exe   # kendi Wine’ını kullan
+```
+
+| Seçenek | Etkisi |
+| --- | --- |
+| `--fullscreen`, `--windowed` | Görüntü modu |
+| `--virtual-desktop <GxY\|auto>` | Wine sanal masaüstünde çalıştırır |
+| `--clientless` | Botlar için düşük kaynak modu |
+| `--runner <ad\|system\|auto>` | Wine sürümünü seçer |
+| `--tr-kbd <mod>` | Türkçe Q klavye düzeltmesi: `auto`, `en-us`, `us-keymap`, `tr-locale`, `off` |
+| `--direct-client` | İstemciyi `sro-injector` ile başlatır |
+| `--dll <yol>` | Ek DLL yükler (`--direct-client` açılır) |
+| `--no-splash` | Açılış ekranını gizler |
+
+<details>
+<summary><b>Ortam değişkenleri</b></summary>
+<br>
+
+| Değişken | Etkisi |
+| --- | --- |
+| `SRO_RUNNER` | `--runner` ile aynı |
+| `SRO_FULLSCREEN=1` | Tam ekrana zorlar |
+| `SRO_VIRTUAL_DESKTOP` | `--virtual-desktop` ile aynı |
+| `SRO_CLIENTLESS=1` | `--clientless` ile aynı |
+| `SRO_TR_KEYBOARD_FIX` | `--tr-kbd` ile aynı değerler |
+| `SRO_DXVK_PATH` | Yerel bir DXVK sürümü kullanır |
+| `SRO_ENABLE_WINETRICKS=1` | Ek DLL’leri winetricks ile de kurar |
+| `RUST_LOG=debug` | Ayrıntılı günlük |
+
+Wine sürümleri, DXVK ve prefix’ler `~/.local/share/silkroad-linux-runtime/` (veya `$XDG_DATA_HOME` altında) tutulur.
+
+</details>
+
+## Uyumluluk
 
 | Guard | Durum | Not |
-| --- | --- | --- |
-| KGuardEDGE | Çalışıyor | Wine + DXVK + `sro-injector` |
-| MaxiGuard | Çalışıyor | `wine-sro-custom` ile karakter seçimi ve oyun içi 3D doğrulandı |
+| --- | :---: | --- |
+| KGuardEDGE | ✅ | Wine, DXVK ve `sro-injector` |
+| MaxiGuard | ✅ | `wine-sro-custom` ile karakter seçimi ve oyun içi 3D doğrulandı |
 
-## Özellikler
-
-- **Yerel launcher:** sunucu gösterimi, yama ilerleme çubuğu ve `.exe` seçici sunan hafif bir X11 penceresi.
-- **Otomatik analiz:** guard, packer ve kurulum dosyalarını çalıştırılabilir dosyadan tanır.
-- **Otomatik hazırlık:** prefix, fontlar, ClearType, `dxvk.conf` ve donanım kimliği sizin yerinize ayarlanır.
-- **GPU algılama:** NVIDIA, AMD ve Intel; hibrit sistemlerde harici ekran kartı tercih edilir.
-- **Bot ve çoklu istemci:** `mBot`, `phBot` ve `sBot` oyunla aynı Wine oturumunu paylaşır.
-- **Sınırlı kapsam:** yalnız Silkroad istemcileri, botlar ve kurulum dosyaları işlenir; diğer `.exe` dosyaları sistem Wine’ına gider.
+Private server’lar birbirinden farklıdır; belirli bir sunucu yine de farklı davranabilir. x86_64 Linux, Vulkan destekli ekran kartı ve X11 veya XWayland gerekir.
 
 ## Sorun giderme
 
-- **Menüde çift kayıt var veya eski sürüm açılıyor:** `~/.local/share/applications/` altındaki `silkroad-linux-runtime.desktop` ve `sro-router.desktop` dosyalarını silin. Bunlar AppImage veya betik kurulumundan kalmış olabilir.
-- **Wayland’de pencere açılmıyor:** XWayland kurun (Arch’ta `xorg-xwayland`).
-- **Vulkan hataları:** ekran kartınızın Vulkan sürücüsünü kurun (Arch’ta `vulkan-radeon`, `vulkan-intel` veya `nvidia-utils`).
-- **Dosya seçici açılmıyor:** `zenity` veya `kdialog` kurun.
+| Sorun | Çözüm |
+| --- | --- |
+| Wayland’de pencere açılmıyor | XWayland kurun (Arch’ta `xorg-xwayland`) |
+| Vulkan hataları | Ekran kartınızın sürücüsünü kurun (`vulkan-radeon`, `vulkan-intel` veya `nvidia-utils`) |
+| Dosya seçici açılmıyor | `zenity` veya `kdialog` kurun |
+| Menüde çift ya da eski kayıt | `~/.local/share/applications/` altındaki `silkroad-linux-runtime.desktop` ve `sro-router.desktop` dosyalarını silin |
 
-## Mimari
+Sorun sürüyorsa dağıtımınızı, ekran kartınızı, sunucu adını ve `RUST_LOG=debug` ile aldığınız çıktıyı ekleyerek [issue açın](https://github.com/halillcam/silkroad-linux-runtime/issues).
 
-```text
-sro-launcher (native X11 window)          double-clicked .exe
-        |                                          |
-        |                                     sro-router ---> sistem wine (diğer .exe)
-        v                                          v
-   sro-core    (detector, PE parser, guard analyzer, config)
-        |
-        v
-   sro-runtime (GPU, provisioner, prefix, MaxiGuard, DXVK, session)
-        |--> sro-splash        (progress window, JSON over stdin)
-        '--> sro-injector.exe  (32-bit mutex and DLL loader, under Wine)
+## Nasıl çalışır
+
+```mermaid
+flowchart LR
+    L[sro-launcher] --> R[sro-runtime]
+    E([.exe]) --> O[sro-router]
+    O -->|Silkroad| R
+    O -->|diğer .exe| W[system wine]
+    R --> S[sro-splash]
+    R --> I[sro-injector.exe]
+    R --> G[Wine + DXVK]
+    I --> G
 ```
 
 | Crate | Görevi |
 | --- | --- |
-| [`sro-core`](crates/sro-core) | Algılama, PE analizi, yapılandırma, hatalar, IPC protokolü |
 | [`sro-launcher`](crates/sro-launcher) | X11 launcher ve masaüstü entegrasyonu |
-| [`sro-router`](crates/sro-router) | `.exe` yönlendirme ve MIME entegrasyonu |
 | [`sro-runtime`](crates/sro-runtime) | Wine, DXVK, prefix ve oturum yönetimi |
+| [`sro-router`](crates/sro-router) | `.exe` dosyalarını yönlendirir |
+| [`sro-core`](crates/sro-core) | Algılama, PE analizi, yapılandırma |
 | [`sro-splash`](crates/sro-splash) | Açılış ekranı |
-| [`sro-injector`](crates/sro-injector) | 32-bit Windows guard yükleyicisi |
+| [`sro-injector`](crates/sro-injector) | 32-bit Windows DLL yükleyicisi |
 
-## Kaynaktan derleme
+## Geliştirme
 
-Rust, `i686-pc-windows-gnu` hedefi ve MinGW-w64 gerekir.
+Rust (rustup ile) ve MinGW-w64 gerekir.
 
 ```bash
-# Debian / Ubuntu / Mint
-sudo apt install mingw-w64 wine wine32 vulkan-tools
-rustup target add i686-pc-windows-gnu
-
 # Arch
 sudo pacman -S --needed rustup mingw-w64-gcc wine
-rustup default stable
-rustup target add i686-pc-windows-gnu
+
+# Debian / Ubuntu / Mint
+sudo apt install mingw-w64 wine wine32 vulkan-tools
 ```
 
 ```bash
+rustup target add i686-pc-windows-gnu
+
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo build --release -p sro-launcher -p sro-runtime -p sro-router -p sro-splash
 cargo build --release -p sro-injector --target i686-pc-windows-gnu
 ```
 
-`Cargo.toml` sürümüyle eşleşen bir `v*` etiketi gönderildiğinde [release workflow](.github/workflows/release.yml) çalışır. Yayından önce paketi Arch Linux’ta doğrular ve AUR için doğru checksum’lı `PKGBUILD` ekler.
-
-## Yol haritası
-
-Planlananlar:
-
-- WPF/.NET sunucu launcher’ları için PK2 yol uyumluluğu
-- Sistem klavye düzenini değiştirmeden Türkçe Q `ı` envanter tuşu için kalıcı çözüm
-- Otomatik ve doğrulamalı font indirici
+Pull request’lere açığız; testlerin ve clippy’nin geçtiğinden emin olun. `Cargo.toml` ile eşleşen bir `v*` etiketi gönderildiğinde [release workflow](.github/workflows/release.yml) çalışır ve yayından önce paketi Arch Linux’ta doğrular.
 
 ## Lisans
 
-MIT, bkz. [LICENSE](LICENSE). Launcher görselleri JellyBitz’e aittir ve yine [MIT](crates/sro-launcher/assets/LICENSE-JellyBitz-SilkroadLauncher.txt) lisanslıdır. Geliştirici: **DeveloperNatanz**.
+[MIT](LICENSE), **DeveloperNatanz**. Launcher görselleri JellyBitz/SilkroadLauncher projesindendir ([MIT](crates/sro-launcher/assets/LICENSE-JellyBitz-SilkroadLauncher.txt)).
+
+Bu, resmî olmayan bir topluluk projesidir; Joymax ile bağlantılı değildir ve onun tarafından desteklenmez. Silkroad Online ve görselleri hak sahiplerine aittir.
