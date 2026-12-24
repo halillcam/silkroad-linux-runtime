@@ -28,7 +28,7 @@ Options:
   --system                Install binaries into /usr/local/bin instead of ~/.local/bin
   --prefix <dir>          Install binaries into <dir>/bin
   --from-dir <dir>        Copy prebuilt binaries directly from <dir>
-  --from-release <tag>    Download release tarball from GitHub (e.g. v0.1.0 or latest)
+  --from-release <tag>    Download release tarball from GitHub (e.g. v1.0.0 or latest)
   --build                 Build release binaries from local Cargo workspace
   --skip-desktop          Skip sro-launcher / sro-router desktop integration
   --uninstall             Remove installed binaries and desktop entries

@@ -1,5 +1,5 @@
 Name:           silkroad-linux-runtime
-Version:        0.1.0
+Version:        1.0.0
 Release:        1%{?dist}
 Summary:        Plug-and-play Silkroad Online compatibility layer and native launcher for Linux
 
@@ -110,5 +110,5 @@ fi
 %{_datadir}/applications/sro-router.desktop
 
 %changelog
-* Thu Dec 24 2026 DeveloperNatanz <https://github.com/halillcam/silkroad-linux-runtime> - 0.1.0-1
-- Initial universal RPM packaging (Phase 7)
+* Thu Dec 24 2026 DeveloperNatanz <https://github.com/halillcam/silkroad-linux-runtime> - 1.0.0-1
+- Release v1.0.0 universal Linux packaging

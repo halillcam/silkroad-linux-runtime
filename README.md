@@ -1,12 +1,14 @@
 # sro-linux-runtime
 
-Rust-based plug-and-play Silkroad Online compatibility layer and native launcher for Linux (Debian, Ubuntu, Linux Mint, Arch, Fedora).
+[English](#sro-linux-runtime) | [Türkçe](#türkçe)
+
+Rust-based plug-and-play Silkroad Online compatibility layer and native launcher for Linux (Debian, Ubuntu, Linux Mint, Arch, Fedora, openSUSE).
 
 Developer: **DeveloperNatanz** (`halillcam/silkroad-linux-runtime`)
 
-## Status: Alpha (`v0.1.0-alpha`)
+## Status: `v1.0.0`
 
-- Project is in **Alpha** stage.
+- Stable universal Linux release (`v1.0.0`).
 - Phases 1–7 implemented and verified (native launcher, PE/DLL analyzer, MaxiGuard/KGuard pipeline, AppImage, `.deb`, `PKGBUILD`, `.rpm`, `install.sh`, CI/CD).
 
 ## Guard Compatibility
@@ -75,6 +77,8 @@ User opens [sro-launcher] (758x473 native X11) OR double-clicks .exe ([sro-route
 
 ### AppImage (all distros)
 
+Download `SilkroadLinuxRuntime-x86_64.AppImage` from [GitHub Releases](https://github.com/halillcam/silkroad-linux-runtime/releases):
+
 ```bash
 chmod +x SilkroadLinuxRuntime-x86_64.AppImage
 ./SilkroadLinuxRuntime-x86_64.AppImage
@@ -135,3 +139,40 @@ Install desktop launcher shortcut:
 ## License
 
 MIT — see [LICENSE](LICENSE). Launcher skin assets by JellyBitz (`crates/sro-launcher/assets/LICENSE-JellyBitz-SilkroadLauncher.txt`, MIT).
+
+---
+
+## Türkçe
+
+Linux (Debian, Ubuntu, Linux Mint, Arch, Manjaro, Fedora, openSUSE) için saf Rust Silkroad Online uyumluluk katmanı ve yerel launcher (`v1.0.0`).
+
+### Öne Çıkanlar
+
+- **Guard uyumluluğu**: **KGuardEDGE** ve **MaxiGuard** doğrulandı (dinamik disk PnP, ACPI köprüsü, 15 temel Windows `.ttf` font + ClearType, DXVK GPL).
+- **Yerel Silkroad Launcher (`sro-launcher`)**: Saf Rust X11 arayüz (~13.9 MB RAM), `Option`, `Select .exe`, sunucu seçimi, mor yükleme çubuğu; oyun başlayınca otomatik kapanır.
+- **Kapsam izolasyonu**: Yalnız Silkroad (`.pk2`) istemcilerini ve botları (`mBot`, `phBot`, `sBot`) yakalar; diğer `.exe` dosyalarını sistem `wine` ikilisine bırakır.
+- **Evrensel GPU ve DXVK**: NVIDIA/AMD/Intel otomatik algılar, hibrit sistemde dGPU seçer, `dxvk.conf` otomatik üretir.
+- **Bot köprüsü ve 32-bit injector**: Çoklu istemci ve botlar aynı `WINEPREFIX` ve `wineserver` oturumunu paylaşır; 32-bit `sro-injector.exe` Guard DLL yükler.
+
+### Kurulum
+
+**AppImage (tüm dağıtımlar — önerilen)**:
+[GitHub Releases](https://github.com/halillcam/silkroad-linux-runtime/releases) sayfasından `SilkroadLinuxRuntime-x86_64.AppImage` indir:
+```bash
+chmod +x SilkroadLinuxRuntime-x86_64.AppImage
+./SilkroadLinuxRuntime-x86_64.AppImage
+```
+
+**Evrensel kurulum betiği (`apt`, `pacman`, `dnf`, `zypper`)**:
+```bash
+./scripts/install.sh --check
+./scripts/install.sh --install-deps
+./scripts/install.sh --uninstall
+```
+- Eksik `wine`, `wine32`, 32-bit Vulkan, `vulkan-tools` ve `zenity` paketlerini kurar.
+- İkilileri `~/.local/bin` (veya `--system` ile `/usr/local/bin`) altına kurar; uygulama menüsü ve masaüstü kısayolunu ekler.
+
+**Dağıtım paketleri**:
+- Debian/Ubuntu/Mint: `sudo apt install ./silkroad-linux-runtime_1.0.0_amd64.deb`
+- Arch Linux / AUR: `packaging/arch/PKGBUILD`
+- Fedora / RPM: `packaging/rpm/sro-linux-runtime.spec`

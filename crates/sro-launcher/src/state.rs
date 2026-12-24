@@ -9,7 +9,7 @@ pub const WIN_WIDTH: u32 = 758;
 pub const WIN_HEIGHT: u32 = 473;
 pub const DEVELOPER_NAME: &str = "DeveloperNatanz";
 pub const GITHUB_REPO_URL: &str = "https://github.com/halillcam/silkroad-linux-runtime";
-pub const APP_VERSION_LABEL: &str = "0.1.0-alpha";
+pub const APP_VERSION_LABEL: &str = env!("CARGO_PKG_VERSION");
 pub const RESOLUTIONS: &[&str] = &["Auto", "1920x1080", "1600x900", "1366x768", "1280x720", "1024x768"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
