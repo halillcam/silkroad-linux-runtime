@@ -119,6 +119,7 @@ jobs:
           name: dist
           path: dist/
           if-no-files-found: error
+          retention-days: 3
 
   verify-arch:
     needs: package-and-release
@@ -174,6 +175,7 @@ jobs:
             dist/.SRCINFO
           include-hidden-files: true
           if-no-files-found: error
+          retention-days: 3
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
