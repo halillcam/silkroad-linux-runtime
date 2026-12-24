@@ -100,6 +100,26 @@ pub fn parse_xdg_desktop_dir(content: &str, home: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Resolves the executable path written to `.desktop` entries, preferring `$APPIMAGE` when
+/// running inside a mounted AppImage so shortcuts survive unmount.
+pub fn resolve_desktop_exec_path(env: &BTreeMap<String, String>) -> std::io::Result<PathBuf> {
+    if let Some(appimage) = env.get("APPIMAGE").filter(|v| !v.trim().is_empty()) {
+        let p = PathBuf::from(appimage);
+        if p.is_absolute() && p.is_file() {
+            return Ok(p);
+        }
+    }
+    std::env::current_exe()
+}
+
+/// Returns true if `path` looks like an ephemeral AppImage FUSE mountpoint without `$APPIMAGE`.
+pub fn is_ephemeral_appimage_mount(path: &Path, env: &BTreeMap<String, String>) -> bool {
+    let has_appimage = env
+        .get("APPIMAGE")
+        .is_some_and(|v| !v.trim().is_empty() && Path::new(v).is_absolute());
+    !has_appimage && path.to_string_lossy().starts_with("/tmp/.mount_")
+}
+
 /// Installs the PNG icon into hicolor theme, registers the application menu `.desktop` file,
 /// and creates a clickable desktop shortcut in `$XDG_DESKTOP_DIR` if present.
 pub fn install_desktop_integration(
@@ -232,5 +252,28 @@ mod tests {
             Path::new("/home/tester"),
         );
         assert_eq!(parsed, Some(PathBuf::from("/home/tester/Masaüstü")));
+    }
+
+    #[test]
+    fn prefers_appimage_env_for_desktop_exec_path() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let fake_appimage = std::env::temp_dir().join(format!("sro_test_{nanos}.AppImage"));
+        fs::write(&fake_appimage, b"stub").unwrap();
+
+        let mut env = BTreeMap::new();
+        env.insert(
+            "APPIMAGE".into(),
+            fake_appimage.to_string_lossy().into_owned(),
+        );
+        assert_eq!(resolve_desktop_exec_path(&env).unwrap(), fake_appimage);
+
+        let mount = Path::new("/tmp/.mount_Silkro123/usr/bin/sro-launcher");
+        assert!(!is_ephemeral_appimage_mount(mount, &env));
+        assert!(is_ephemeral_appimage_mount(mount, &BTreeMap::new()));
+
+        let _ = fs::remove_file(&fake_appimage);
     }
 }

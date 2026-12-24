@@ -1,0 +1,110 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  package-and-release:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build and packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mingw-w64 desktop-file-utils dpkg file squashfs-tools curl
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: i686-pc-windows-gnu
+
+      - name: Cache Cargo artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-release-cargo-${{ hashFiles('**/Cargo.toml') }}
+
+      - name: Determine version
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' Cargo.toml)"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version: ${VERSION}"
+
+      - name: Verify tests and lints
+        run: |
+          cargo test --workspace
+          cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build release binaries
+        run: |
+          cargo build --release -p sro-launcher -p sro-runtime -p sro-router -p sro-splash
+          cargo build --release -p sro-injector --target i686-pc-windows-gnu
+
+      - name: Build AppImage
+        run: |
+          ./packaging/appimage/build-appimage.sh \
+            --skip-build \
+            --output dist/SilkroadLinuxRuntime-x86_64.AppImage
+          APPIMAGE_EXTRACT_AND_RUN=1 ./dist/SilkroadLinuxRuntime-x86_64.AppImage --version
+
+      - name: Build Debian package
+        run: |
+          ./packaging/deb/build-deb.sh \
+            --skip-build \
+            --version "${{ steps.meta.outputs.version }}" \
+            --output-dir dist
+
+      - name: Build portable tar.gz archive
+        run: |
+          VER="${{ steps.meta.outputs.version }}"
+          STAGE="target/tarball/silkroad-linux-runtime-${VER}-x86_64-linux"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          install -m 0755 target/release/sro-launcher "$STAGE/"
+          install -m 0755 target/release/sro-runtime "$STAGE/"
+          install -m 0755 target/release/sro-router "$STAGE/"
+          install -m 0755 target/release/sro-splash "$STAGE/"
+          install -m 0644 target/i686-pc-windows-gnu/release/sro-injector.exe "$STAGE/"
+          install -m 0644 LICENSE README.md "$STAGE/"
+          install -m 0644 crates/sro-launcher/assets/LICENSE-JellyBitz-SilkroadLauncher.txt "$STAGE/"
+          install -m 0755 scripts/install.sh "$STAGE/"
+          tar -C target/tarball -czf "dist/silkroad-linux-runtime-${VER}-x86_64-linux.tar.gz" \
+            "silkroad-linux-runtime-${VER}-x86_64-linux"
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          sha256sum SilkroadLinuxRuntime-x86_64.AppImage *.deb *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/SilkroadLinuxRuntime-x86_64.AppImage
+            dist/*.deb
+            dist/*.tar.gz
+            dist/SHA256SUMS
+          generate_release_notes: true

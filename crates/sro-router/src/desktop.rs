@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -102,6 +103,24 @@ pub fn render_desktop_entry(router_bin: &Path) -> String {
          Categories=Game;Utility;\n\
          MimeType={mime_list};\n"
     )
+}
+
+/// Resolves the executable path registered in `sro-router.desktop`, preferring `$APPIMAGE`
+/// when invoked from a mounted AppImage so MIME associations persist after unmount.
+pub fn resolve_router_exec_path() -> std::io::Result<PathBuf> {
+    if let Some(path) = appimage_exec_override(std::env::var_os("APPIMAGE").as_deref()) {
+        return Ok(path);
+    }
+    std::env::current_exe()
+}
+
+pub fn appimage_exec_override(raw: Option<&OsStr>) -> Option<PathBuf> {
+    let raw = raw?;
+    if raw.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    (path.is_absolute() && path.is_file()).then_some(path)
 }
 
 /// Installs `sro-router.desktop` into the XDG user applications directory and registers MIME defaults.
@@ -366,5 +385,27 @@ application/x-dosexec=sro-router.desktop;\n";
         assert_eq!(cleaned_again, 0);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prefers_appimage_override_when_file_exists() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let fake_appimage = std::env::temp_dir().join(format!("sro_router_{nanos}.AppImage"));
+        fs::write(&fake_appimage, b"stub").unwrap();
+
+        assert_eq!(
+            appimage_exec_override(Some(fake_appimage.as_os_str())),
+            Some(fake_appimage.clone())
+        );
+        assert_eq!(appimage_exec_override(Some(OsStr::new(""))), None);
+        assert_eq!(
+            appimage_exec_override(Some(OsStr::new("relative.AppImage"))),
+            None
+        );
+
+        let _ = fs::remove_file(&fake_appimage);
     }
 }

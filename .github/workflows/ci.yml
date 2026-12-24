@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mingw-w64 desktop-file-utils file
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: i686-pc-windows-gnu
+
+      - name: Cache Cargo artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml') }}
+
+      - name: Run unit tests
+        run: cargo test --workspace
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build release Linux binaries
+        run: cargo build --release -p sro-launcher -p sro-runtime -p sro-router -p sro-splash
+
+      - name: Cross-compile 32-bit Windows injector
+        run: cargo build --release -p sro-injector --target i686-pc-windows-gnu
+
+      - name: Validate scripts and binaries
+        run: |
+          bash -n scripts/install.sh packaging/appimage/build-appimage.sh packaging/deb/build-deb.sh
+          sh -n packaging/appimage/AppRun
+          ./target/release/sro-launcher --version
+          ./target/release/sro-runtime --version
+          ./target/release/sro-router --version
+          ./target/release/sro-splash --version
+          file target/i686-pc-windows-gnu/release/sro-injector.exe
+          ./scripts/install.sh --check
+          ./packaging/appimage/build-appimage.sh --skip-build --check-only

@@ -7,8 +7,7 @@ Developer: **DeveloperNatanz** (`halillcam/silkroad-linux-runtime`)
 ## Status: Alpha (`v0.1.0-alpha`)
 
 - Project is in **Alpha** stage.
-- Phases 1–6 implemented and verified (`117/117` unit tests, `0` clippy warnings).
-- Phase 7 (universal Linux packaging: AppImage, `.deb`, `PKGBUILD`, `.rpm`, `install.sh`, CI/CD) in progress.
+- Phases 1–7 implemented and verified (native launcher, PE/DLL analyzer, MaxiGuard/KGuard pipeline, AppImage, `.deb`, `PKGBUILD`, `.rpm`, `install.sh`, CI/CD).
 
 ## Guard Compatibility
 
@@ -72,6 +71,35 @@ User opens [sro-launcher] (758x473 native X11) OR double-clicks .exe ([sro-route
 - **Linux Desktop & UI**: Pure Rust X11 protocol backend, XDG Desktop Entry & `xdg-mime` standards.
 - **Windows Interop**: Direct Win32 FFI (`kernel32.dll`) for 32-bit mutex creation and suspended-process DLL injection.
 
+## Install
+
+### AppImage (all distros)
+
+```bash
+chmod +x SilkroadLinuxRuntime-x86_64.AppImage
+./SilkroadLinuxRuntime-x86_64.AppImage
+```
+
+- Pass `.exe` path to route through `sro-router` (`./SilkroadLinuxRuntime-x86_64.AppImage /path/to/Silkroad.exe`).
+- Build locally: `./packaging/appimage/build-appimage.sh`.
+
+### Universal Installer (`apt`, `pacman`, `dnf`, `zypper`)
+
+```bash
+./scripts/install.sh --check
+./scripts/install.sh --install-deps
+./scripts/install.sh --uninstall
+```
+
+- Auto-detects Debian/Ubuntu/Mint (`apt`), Arch/Manjaro/EndeavourOS (`pacman`), Fedora/RHEL (`dnf`), openSUSE (`zypper`).
+- Installs `sro-launcher`, `sro-runtime`, `sro-router`, `sro-splash`, `sro-injector.exe` to `~/.local/bin` (or `/usr/local/bin` with `--system`).
+
+### Distro Packages
+
+- Debian/Ubuntu/Mint: `./packaging/deb/build-deb.sh` (`packaging/deb/control`)
+- Arch Linux / AUR: `packaging/arch/PKGBUILD`
+- Fedora / RPM: `packaging/rpm/sro-linux-runtime.spec`
+
 ## Build & Verification
 
 Prerequisites on Debian/Ubuntu/Linux Mint:
@@ -101,7 +129,7 @@ Install desktop launcher shortcut:
 - **Phase 4 (Done)**: Pure Rust X11 Silkroad splash UI + stdin JSON IPC.
 - **Phase 5 (Done)**: 32-bit Win32 `sro-injector`, shared `wineserver` session & bot bridge, CP1254 Turkish font support, MaxiGuard VM & font crash fix.
 - **Phase 6 (Done)**: Native Rust `sro-launcher`, 2-layer PE/DLL & guard/installer analyzer, automated MaxiGuard/font/disk/ACPI/DXVK prefix pipeline.
-- **Phase 7 (Next)**: Universal Linux packaging (AppImage, `.deb`, `PKGBUILD`, `.rpm`, `install.sh`), GitHub Actions CI/CD.
+- **Phase 7 (Done)**: Universal Linux packaging (`AppImage`, `.deb`, `PKGBUILD`, `.rpm`, `scripts/install.sh`), GitHub Actions CI/CD (`ci.yml`, `release.yml`).
 - **Phase 8 (Planned)**: WPF/.NET server launcher PK2 path compatibility, permanent Turkish Q `ı` -> Inventory fix without host keymap switch, automated verified font fetcher.
 
 ## License

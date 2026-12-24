@@ -1,0 +1,44 @@
+#!/bin/sh
+set -eu
+
+SELF="$(readlink -f "$0")"
+APPDIR="${APPDIR:-$(dirname "$SELF")}"
+BIN_DIR="$APPDIR/usr/bin"
+
+if [ "$#" -gt 0 ]; then
+    case "$1" in
+        --launcher)
+            shift
+            exec "$BIN_DIR/sro-launcher" "$@"
+            ;;
+        --router)
+            shift
+            exec "$BIN_DIR/sro-router" "$@"
+            ;;
+        --runtime)
+            shift
+            exec "$BIN_DIR/sro-runtime" "$@"
+            ;;
+        --splash)
+            shift
+            exec "$BIN_DIR/sro-splash" "$@"
+            ;;
+        --dry-run)
+            exec "$BIN_DIR/sro-router" "$@"
+            ;;
+        --)
+            if [ "$#" -ge 2 ]; then
+                case "$2" in
+                    *.exe|*.EXE|*.msi|*.MSI)
+                        exec "$BIN_DIR/sro-router" "$@"
+                        ;;
+                esac
+            fi
+            ;;
+        *.exe|*.EXE|*.msi|*.MSI)
+            exec "$BIN_DIR/sro-router" "$@"
+            ;;
+    esac
+fi
+
+exec "$BIN_DIR/sro-launcher" "$@"

@@ -310,7 +310,7 @@ where
             Ok(Some(Component::Router.version_banner()))
         }
         RouterCommand::InstallDesktop => {
-            let router_bin = std::env::current_exe()?;
+            let router_bin = desktop::resolve_router_exec_path()?;
             let xdg = desktop::XdgPaths::from_env()?;
             let message = desktop::install_desktop(&router_bin, &xdg)?;
             Ok(Some(message))

@@ -1,0 +1,12 @@
+Package: silkroad-linux-runtime
+Version: @VERSION@
+Section: games
+Priority: optional
+Architecture: @ARCH@
+Maintainer: DeveloperNatanz <https://github.com/halillcam/silkroad-linux-runtime>
+Depends: libc6 (>= 2.34), libgcc-s1, wine
+Recommends: wine32 | wine64, vulkan-tools, mesa-vulkan-drivers, zenity | kdialog, desktop-file-utils, xdg-utils
+Homepage: https://github.com/halillcam/silkroad-linux-runtime
+Description: Plug-and-play Silkroad Online compatibility layer for Linux
+ Lightweight native Rust Silkroad Online launcher, .pk2/bot MIME router,
+ DXVK/MaxiGuard/KGuardEDGE Wine runtime, splash UI, and 32-bit guard injector.

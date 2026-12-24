@@ -12,7 +12,10 @@ use sro_core::Component;
 use tracing::{info, warn};
 
 use crate::controller::LauncherController;
-use crate::desktop::{install_desktop_integration, uninstall_desktop_integration};
+use crate::desktop::{
+    install_desktop_integration, is_ephemeral_appimage_mount, resolve_desktop_exec_path,
+    uninstall_desktop_integration,
+};
 use crate::service::RealLauncherBackend;
 use crate::ui::assets::APP_ICON_PNG;
 
@@ -33,7 +36,7 @@ fn main() -> Result<()> {
 
     let env = collect_env();
     if args.iter().any(|a| a == "--install-desktop") {
-        let exe = std::env::current_exe()?;
+        let exe = resolve_desktop_exec_path(&env)?;
         let report = install_desktop_integration(&exe, APP_ICON_PNG, &env)?;
         println!("icon={}", report.icon_path.display());
         println!("desktop_app={}", report.app_desktop_path.display());
@@ -73,21 +76,23 @@ fn main() -> Result<()> {
     }
 
     // Auto-install app menu icon & desktop shortcut once if missing.
-    if let Ok(exe) = std::env::current_exe() {
-        let data_home = env
-            .get("XDG_DATA_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| env.get("HOME").map(|h| PathBuf::from(h).join(".local/share")));
-        if let Some(dh) = data_home {
-            let desktop_file = dh.join("applications").join(desktop::DESKTOP_FILE_NAME);
-            if !desktop_file.exists() {
-                if let Ok(rep) = install_desktop_integration(&exe, APP_ICON_PNG, &env) {
-                    info!(
-                        desktop = %rep.app_desktop_path.display(),
-                        icon = %rep.icon_path.display(),
-                        "installed Silkroad Linux Runtime desktop entry and icon"
-                    );
+    if let Ok(exe) = resolve_desktop_exec_path(&env) {
+        if !is_ephemeral_appimage_mount(&exe, &env) {
+            let data_home = env
+                .get("XDG_DATA_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| env.get("HOME").map(|h| PathBuf::from(h).join(".local/share")));
+            if let Some(dh) = data_home {
+                let desktop_file = dh.join("applications").join(desktop::DESKTOP_FILE_NAME);
+                if !desktop_file.exists() {
+                    if let Ok(rep) = install_desktop_integration(&exe, APP_ICON_PNG, &env) {
+                        info!(
+                            desktop = %rep.app_desktop_path.display(),
+                            icon = %rep.icon_path.display(),
+                            "installed Silkroad Linux Runtime desktop entry and icon"
+                        );
+                    }
                 }
             }
         }
