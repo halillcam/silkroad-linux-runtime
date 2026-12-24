@@ -198,7 +198,7 @@ Pull request’lere açığız; testlerin ve clippy’nin geçtiğinden emin olu
 ## Geliştiriciler
 
 - [DeveloperNatanz](https://github.com/halillcam): ana geliştirici
-- [fr0stb1rd](https://fr0stb1rd.gitlab.io)
+- [fr0stb1rd](https://fr0stb1rd.gitlab.io): Arch Linux paketi ve çeşitli geliştirmeler
 
 ## Lisans
 

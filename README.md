@@ -198,7 +198,7 @@ Pull requests are welcome. Please make sure tests and clippy pass. Pushing a `v*
 ## Developers
 
 - [DeveloperNatanz](https://github.com/halillcam): lead developer
-- [fr0stb1rd](https://fr0stb1rd.gitlab.io)
+- [fr0stb1rd](https://fr0stb1rd.gitlab.io): Arch Linux package and various improvements
 
 ## License
 
