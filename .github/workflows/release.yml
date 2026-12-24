@@ -91,7 +91,7 @@ jobs:
           install -m 0755 target/release/sro-router "$STAGE/"
           install -m 0755 target/release/sro-splash "$STAGE/"
           install -m 0644 target/i686-pc-windows-gnu/release/sro-injector.exe "$STAGE/"
-          install -m 0644 LICENSE README.md "$STAGE/"
+          install -m 0644 LICENSE README.md README.tr.md "$STAGE/"
           install -m 0644 crates/sro-launcher/assets/LICENSE-JellyBitz-SilkroadLauncher.txt "$STAGE/"
           install -m 0755 scripts/install.sh "$STAGE/"
           install -m 0644 packaging/linux/*.desktop "$STAGE/"
