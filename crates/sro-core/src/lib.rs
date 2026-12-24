@@ -1,9 +1,18 @@
+pub mod analyzer;
+pub mod config;
 pub mod detector;
 pub mod error;
 pub mod logging;
 pub mod pe;
 pub mod splash_ipc;
 
+pub use analyzer::{
+    analyze_target, detect_installer_signature, inspect_pe_module, match_installer_bytes,
+    parse_wine_loaddll_errors, shannon_entropy, AnalysisReport, CompatProfile,
+    DiscoveredExecutable, ExeRole, GuardFinding, InstallerKind, MissingComponent, ModuleSummary,
+    PackerKind, PeArch,
+};
+pub use config::{LauncherConfig, LaunchMode, TurkishKeyboardMode, UiLanguage, CONFIG_SUBDIR, LAUNCHER_CONFIG_FILE};
 pub use detector::{detect_target, DetectionReason, DetectionResult, TargetKind};
 pub use error::{CoreError, CoreResult};
 pub use pe::{is_pe32_dll, read_pe_version_info, PeVersionInfo};
@@ -21,6 +30,7 @@ pub enum Component {
     Router,
     Runtime,
     Splash,
+    Launcher,
     Injector,
 }
 
@@ -31,6 +41,7 @@ impl Component {
             Self::Router => "sro-router",
             Self::Runtime => "sro-runtime",
             Self::Splash => "sro-splash",
+            Self::Launcher => "sro-launcher",
             Self::Injector => "sro-injector",
         }
     }
@@ -56,6 +67,7 @@ mod tests {
         assert_eq!(Component::Router.as_str(), "sro-router");
         assert_eq!(Component::Runtime.as_str(), "sro-runtime");
         assert_eq!(Component::Splash.as_str(), "sro-splash");
+        assert_eq!(Component::Launcher.as_str(), "sro-launcher");
         assert_eq!(Component::Injector.as_str(), "sro-injector");
     }
 

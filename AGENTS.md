@@ -35,7 +35,8 @@ wine target/i686-pc-windows-gnu/debug/sro-injector.exe --version
 3. **FAZ 3**: GPU vendor detection, shared base prefix, DLL setup, `dxvk.conf` generation (`sro-runtime`).
 4. **FAZ 4**: Native Rust splash UI + Unix Domain Socket IPC (`sro-splash`).
 5. **FAZ 5**: 32-bit Mutex + `CREATE_SUSPENDED` Guard DLL injection (`sro-injector`), shared wineserver lock, bot bridge, clientless protection.
-6. **FAZ 6**: Universal packaging (`.deb`, `PKGBUILD`, `.rpm`, AppImage, `install.sh`), CI/CD, docs.
+6. **FAZ 6**: Iconic Silkroad launcher (`sro-launcher` — Stitch MCP design + pure Rust native UI, patch loading bar), 2-layer PE/DLL & guard/installer analyzer (`sro-core`), automated MaxiGuard/font/disk/ACPI/DXVK prefix setup, Turkish Q `ı`/`I` Inventory fix.
+7. **FAZ 7**: Universal packaging (`.deb`, `PKGBUILD`, `.rpm`, AppImage, `install.sh`), CI/CD, docs.
 
 ## QA Audit Criteria (All 5 Mandatory)
 1. Intercepts only Silkroad clients and bots?

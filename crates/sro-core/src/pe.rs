@@ -2,15 +2,15 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-const DOS_MAGIC: &[u8; 2] = b"MZ";
-const PE_SIGNATURE: &[u8; 4] = b"PE\0\0";
-const IMAGE_FILE_MACHINE_I386: u16 = 0x014C;
-const IMAGE_FILE_DLL: u16 = 0x2000;
-const PE32_MAGIC: u16 = 0x010B;
-const PE32_PLUS_MAGIC: u16 = 0x020B;
+pub(crate) const DOS_MAGIC: &[u8; 2] = b"MZ";
+pub(crate) const PE_SIGNATURE: &[u8; 4] = b"PE\0\0";
+pub(crate) const IMAGE_FILE_MACHINE_I386: u16 = 0x014C;
+pub(crate) const IMAGE_FILE_DLL: u16 = 0x2000;
+pub(crate) const PE32_MAGIC: u16 = 0x010B;
+pub(crate) const PE32_PLUS_MAGIC: u16 = 0x020B;
 const RT_VERSION: u32 = 16;
 const RESOURCE_DATA_DIR_INDEX: usize = 2;
-const MAX_SECTIONS: usize = 256;
+pub(crate) const MAX_SECTIONS: usize = 256;
 const MAX_DIR_ENTRIES: usize = 256;
 const MAX_VERSION_RESOURCE_SIZE: usize = 64 * 1024;
 
@@ -71,15 +71,25 @@ impl PeVersionInfo {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct SectionHeader {
-    virtual_size: u32,
-    virtual_address: u32,
-    size_of_raw_data: u32,
-    pointer_to_raw_data: u32,
+pub(crate) struct SectionHeader {
+    pub(crate) name: [u8; 8],
+    pub(crate) virtual_size: u32,
+    pub(crate) virtual_address: u32,
+    pub(crate) size_of_raw_data: u32,
+    pub(crate) pointer_to_raw_data: u32,
 }
 
 impl SectionHeader {
-    fn rva_to_offset(self, rva: u32) -> Option<u64> {
+    pub(crate) fn name_str(&self) -> String {
+        let end = self
+            .name
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(self.name.len());
+        String::from_utf8_lossy(&self.name[..end]).into_owned()
+    }
+
+    pub(crate) fn rva_to_offset(self, rva: u32) -> Option<u64> {
         let span = self.virtual_size.max(self.size_of_raw_data);
         let end = self.virtual_address.checked_add(span)?;
         if rva < self.virtual_address || rva >= end {
@@ -207,7 +217,10 @@ pub fn read_pe_version_info(path: &Path) -> Option<PeVersionInfo> {
     let mut sections = Vec::with_capacity(num_sections);
     for i in 0..num_sections {
         let base = i * 40;
+        let mut name = [0u8; 8];
+        name.copy_from_slice(&section_bytes[base..base + 8]);
         sections.push(SectionHeader {
+            name,
             virtual_size: read_u32_le(&section_bytes, base + 8)?,
             virtual_address: read_u32_le(&section_bytes, base + 12)?,
             size_of_raw_data: read_u32_le(&section_bytes, base + 16)?,
@@ -292,11 +305,11 @@ fn read_resource_dir_entries(
     Some(entries)
 }
 
-fn rva_to_offset(sections: &[SectionHeader], rva: u32) -> Option<u64> {
+pub(crate) fn rva_to_offset(sections: &[SectionHeader], rva: u32) -> Option<u64> {
     sections.iter().find_map(|s| s.rva_to_offset(rva))
 }
 
-fn read_bytes(file: &mut File, file_len: u64, offset: u64, len: usize) -> Option<Vec<u8>> {
+pub(crate) fn read_bytes(file: &mut File, file_len: u64, offset: u64, len: usize) -> Option<Vec<u8>> {
     let end = offset.checked_add(u64::try_from(len).ok()?)?;
     if end > file_len {
         return None;
@@ -307,12 +320,12 @@ fn read_bytes(file: &mut File, file_len: u64, offset: u64, len: usize) -> Option
     Some(buf)
 }
 
-fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
+pub(crate) fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
     let slice = bytes.get(offset..offset + 2)?;
     Some(u16::from_le_bytes([slice[0], slice[1]]))
 }
 
-fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+pub(crate) fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
     let slice = bytes.get(offset..offset + 4)?;
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }

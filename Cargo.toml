@@ -5,6 +5,7 @@ members = [
     "crates/sro-router",
     "crates/sro-runtime",
     "crates/sro-splash",
+    "crates/sro-launcher",
     "crates/sro-injector",
 ]
 

@@ -19,8 +19,8 @@ pub const SESSION_SCHEMA_VERSION: &str = "1";
 pub const CLIENTLESS_FRAME_RATE: &str = "15";
 pub const MULTICLIENT_FRAME_RATE: &str = "30";
 pub const DEFAULT_VIRTUAL_DESKTOP: &str = "640x480";
-pub const WINESERVER_GRACEFUL_WAIT_TIMEOUT: Duration = Duration::from_millis(500);
-pub const WINESERVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+pub const WINESERVER_GRACEFUL_WAIT_TIMEOUT: Duration = Duration::from_millis(250);
+pub const WINESERVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(1200);
 
 const LOCK_FILE_NAME: &str = ".sessions.lock";
 const LOCK_RETRY_ATTEMPTS: usize = 50;

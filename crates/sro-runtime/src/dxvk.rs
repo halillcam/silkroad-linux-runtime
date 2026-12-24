@@ -29,6 +29,7 @@ pub struct DxvkConfig {
     pub track_pipeline_lifetime: bool,
     pub dxvk_allow_fse: bool,
     pub d3d9_defer_surface_creation: bool,
+    pub d3d9_count_losable_resources: bool,
     pub d3d9_max_frame_latency: u32,
     pub d3d9_present_interval: i32,
     pub d3d9_num_back_buffers: u32,
@@ -51,6 +52,7 @@ impl DxvkConfig {
             track_pipeline_lifetime: true,
             dxvk_allow_fse: false,
             d3d9_defer_surface_creation: true,
+            d3d9_count_losable_resources: false,
             d3d9_max_frame_latency: 1,
             d3d9_present_interval: 0,
             d3d9_num_back_buffers: 3,
@@ -76,6 +78,11 @@ impl DxvkConfig {
         } else {
             "False"
         };
+        let losable = if self.d3d9_count_losable_resources {
+            "True"
+        } else {
+            "False"
+        };
         let force_windowed = if self.d3d9_force_windowed {
             "True"
         } else {
@@ -90,6 +97,7 @@ impl DxvkConfig {
              dxvk.trackPipelineLifetime = {track}\n\
              dxvk.allowFse = {allow_fse}\n\
              d3d9.deferSurfaceCreation = {defer}\n\
+             d3d9.countLosableResources = {losable}\n\
              d3d9.maxFrameLatency = {}\n\
              d3d9.presentInterval = {}\n\
              d3d9.numBackBuffers = {}\n\
@@ -117,13 +125,9 @@ impl DxvkConfig {
     }
 }
 
-/// Leaves CPU headroom for the Silkroad main thread and wineserver to prevent frame drops.
+/// Uses `nproc / 2` (clamped `1..=8`) so shader compilation never starves the Silkroad main thread.
 pub fn recommended_compiler_threads(logical_cores: usize) -> usize {
-    match logical_cores {
-        0..=2 => 1,
-        3 | 4 => 2,
-        n => (n - 2).clamp(2, 8),
-    }
+    (logical_cores / 2).clamp(1, 8)
 }
 
 /// Merges `DEFAULT_DLL_OVERRIDES` with any user-provided `WINEDLLOVERRIDES` string.
@@ -320,7 +324,7 @@ mod tests {
         assert_eq!(recommended_compiler_threads(1), 1);
         assert_eq!(recommended_compiler_threads(2), 1);
         assert_eq!(recommended_compiler_threads(4), 2);
-        assert_eq!(recommended_compiler_threads(8), 6);
+        assert_eq!(recommended_compiler_threads(8), 4);
         assert_eq!(recommended_compiler_threads(16), 8);
     }
 
@@ -332,10 +336,11 @@ mod tests {
         let text = cfg.render();
 
         assert!(text.contains("dxvk.enableGraphicsPipelineLibrary = True"));
-        assert!(text.contains("dxvk.numCompilerThreads = 6"));
+        assert!(text.contains("dxvk.numCompilerThreads = 4"));
         assert!(text.contains("dxvk.trackPipelineLifetime = True"));
         assert!(text.contains("dxvk.allowFse = False"));
         assert!(text.contains("d3d9.deferSurfaceCreation = True"));
+        assert!(text.contains("d3d9.countLosableResources = False"));
         assert!(text.contains("d3d9.maxFrameLatency = 1"));
         assert!(text.contains("d3d9.presentInterval = 0"));
         assert!(text.contains("d3d9.numBackBuffers = 3"));

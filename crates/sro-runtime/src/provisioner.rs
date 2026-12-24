@@ -27,15 +27,23 @@ const UNKNOWN_TOTAL_REPORT_STEP: u64 = 512 * 1024;
 /// Managed component handled by the automatic provisioner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProvisionComponent {
+    Analyzer,
     WineRunner,
     Dxvk,
+    Fonts,
+    AntiVm,
+    Registry,
 }
 
 impl ProvisionComponent {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Analyzer => "analyzer",
             Self::WineRunner => "wine-runner",
             Self::Dxvk => "dxvk",
+            Self::Fonts => "fonts",
+            Self::AntiVm => "anti-vm",
+            Self::Registry => "registry",
         }
     }
 }

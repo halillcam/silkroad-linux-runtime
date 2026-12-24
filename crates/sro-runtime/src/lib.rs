@@ -1,6 +1,9 @@
 pub mod dxvk;
 pub mod gpu;
 pub mod injector;
+pub mod installer;
+pub mod keyboard;
+pub mod maxiguard;
 pub mod prefix;
 pub mod provisioner;
 pub mod session;
@@ -12,11 +15,14 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 use anyhow::Result;
-use sro_core::{detect_target, Component, TargetKind};
+use sro_core::{
+    analyze_target, detect_target, parse_wine_loaddll_errors, AnalysisReport, Component,
+    LauncherConfig, TargetKind, TurkishKeyboardMode,
+};
 use thiserror::Error;
 use tracing::{info, warn};
 
@@ -25,11 +31,22 @@ use crate::gpu::{build_gpu_env, detect_gpus, GpuReport};
 use crate::injector::{
     build_injection_plan, build_injector_args, DirectClientRequest, InjectionPlan,
 };
+use crate::installer::{
+    find_new_installed_game_exe, installer_watch_roots, record_installed_profile,
+    snapshot_game_dirs,
+};
+use crate::keyboard::{
+    apply_locale_and_keyboard_env, host_has_en_us_utf8_locale, is_turkish_primary_layout,
+    query_host_xkb_layouts, XkbGroupGuard,
+};
+use crate::maxiguard::{apply_disk_env, detect_primary_host_disk};
 use crate::prefix::{
-    detect_desktop_resolution, host_has_turkish_utf8_locale, prepare_prefixes,
+    detect_desktop_resolution, host_has_turkish_utf8_locale, prepare_prefixes_with_progress,
     read_silkcfg_resolution, PrefixLayout, PrefixPrepReport,
 };
-use crate::provisioner::{ensure_dxvk, ensure_wine_runner, ProvisionPaths, ResolvedWine, WineSource};
+use crate::provisioner::{
+    ensure_dxvk, ensure_wine_runner, ProgressReporter, ProvisionPaths, ResolvedWine, WineSource,
+};
 use crate::session::{
     apply_session_and_resource_env, current_unix_secs, decide_session_bridge,
     dxvk_conf_path_for_mode, dxvk_config_for_mode, inspect_sessions, load_and_prune_sessions,
@@ -114,6 +131,7 @@ pub enum RuntimeCommand {
         kind_override: Option<TargetKind>,
         dry_run: bool,
         prepare_only: bool,
+        skip_prepare: bool,
         install_runner: bool,
         install_dxvk: bool,
         no_splash: bool,
@@ -124,10 +142,13 @@ pub enum RuntimeCommand {
         clientless: bool,
         windowed: bool,
         virtual_desktop: Option<String>,
+        installer: bool,
+        tr_kbd: Option<TurkishKeyboardMode>,
+        runner_override: Option<String>,
     },
 }
 
-/// Optional launch controls for direct-client injection, clientless throttling, and session pruning.
+/// Optional launch controls for direct-client injection, clientless throttling, installer, and keyboard fix.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchOptions {
     pub direct_client: DirectClientRequest,
@@ -135,6 +156,10 @@ pub struct LaunchOptions {
     pub windowed: bool,
     pub virtual_desktop: Option<String>,
     pub prune_stale_sessions: bool,
+    pub installer: bool,
+    pub skip_prepare: bool,
+    pub tr_kbd_mode: TurkishKeyboardMode,
+    pub runner_override: Option<String>,
 }
 
 impl Default for LaunchOptions {
@@ -145,6 +170,10 @@ impl Default for LaunchOptions {
             windowed: true,
             virtual_desktop: None,
             prune_stale_sessions: false,
+            installer: false,
+            skip_prepare: false,
+            tr_kbd_mode: TurkishKeyboardMode::Auto,
+            runner_override: None,
         }
     }
 }
@@ -156,6 +185,10 @@ pub struct LaunchPlan {
     pub target: PathBuf,
     pub target_dir: PathBuf,
     pub args: Vec<OsString>,
+    pub analysis: Option<AnalysisReport>,
+    pub is_installer: bool,
+    pub tr_kbd_mode: TurkishKeyboardMode,
+    pub xkb_layouts: Vec<String>,
     pub wine: Option<ResolvedWine>,
     pub wineserver: Option<PathBuf>,
     pub gpu: GpuReport,
@@ -186,6 +219,16 @@ impl LaunchPlan {
         lines.push(format!("target={}", self.target.display()));
         lines.push(format!("target_dir={}", self.target_dir.display()));
         lines.push(format!("kind={}", self.kind.as_str()));
+        lines.push(format!("is_installer={}", self.is_installer));
+        lines.push(format!("tr_kbd_mode={}", self.tr_kbd_mode.as_str()));
+        if let Some(analysis) = &self.analysis {
+            lines.push(format!("pe_arch={}", analysis.arch.as_str()));
+            lines.push(format!("pe_guard={}", analysis.guard_summary()));
+            lines.push(format!("pe_scan_ms={}", analysis.scan_duration_ms));
+            lines.push(format!("pe_dlls_scanned={}", analysis.scanned_dll_count));
+            lines.push(format!("pe_max_entropy={:.2}", analysis.max_entropy()));
+            lines.push(format!("pe_safe_compat={}", analysis.profile.safe_full_compat));
+        }
         lines.push(format!("args_count={}", self.args.len()));
         lines.push(format!(
             "wine={}",
@@ -324,6 +367,16 @@ impl LaunchPlan {
                 "prep_registry_overrides_updated={}",
                 prep.registry_overrides_updated
             ));
+            lines.push(format!("prep_core_fonts={}/15", prep.core_fonts_present));
+            lines.push(format!("prep_core_fonts_copied={}", prep.core_fonts_copied));
+            lines.push(format!("prep_storage_pnp_updated={}", prep.storage_pnp_updated));
+            lines.push(format!("prep_cleartype_updated={}", prep.cleartype_updated));
+            if let Some(acpi) = &prep.acpi_status {
+                lines.push(format!("prep_acpi={}", acpi.short_label()));
+            }
+            if let Some(disk) = &prep.disk_model {
+                lines.push(format!("prep_disk={disk}"));
+            }
         }
 
         lines.push("env:".to_string());
@@ -349,6 +402,7 @@ where
     let mut kind_override = None;
     let mut dry_run = false;
     let mut prepare_only = false;
+    let mut skip_prepare = false;
     let mut install_runner = false;
     let mut install_dxvk = false;
     let mut no_splash = false;
@@ -359,6 +413,9 @@ where
     let mut clientless = false;
     let mut windowed = true;
     let mut virtual_desktop: Option<String> = None;
+    let mut installer = false;
+    let mut tr_kbd: Option<TurkishKeyboardMode> = None;
+    let mut runner_override: Option<String> = None;
     let mut target: Option<PathBuf> = None;
     let mut passthrough_args = Vec::new();
 
@@ -383,6 +440,17 @@ where
                 virtual_desktop = Some(validate_virtual_desktop_arg(val)?);
                 continue;
             }
+            if let Some(val) = raw_str.and_then(|s| s.strip_prefix("--tr-kbd=")) {
+                tr_kbd = Some(
+                    TurkishKeyboardMode::parse(val)
+                        .ok_or_else(|| RuntimeError::UnsupportedArgument(format!("--tr-kbd={val}")))?,
+                );
+                continue;
+            }
+            if let Some(val) = raw_str.and_then(|s| s.strip_prefix("--runner=")) {
+                runner_override = Some(val.to_string());
+                continue;
+            }
         }
 
         match raw_str {
@@ -394,6 +462,9 @@ where
             }
             Some("--prepare-only") if target.is_none() => {
                 prepare_only = true;
+            }
+            Some("--skip-prepare") if target.is_none() => {
+                skip_prepare = true;
             }
             Some("--install-runner") if target.is_none() => {
                 install_runner = true;
@@ -446,6 +517,25 @@ where
                     .ok_or(RuntimeError::MissingArgumentValue("--virtual-desktop"))?;
                 virtual_desktop = Some(validate_virtual_desktop_arg(&value.to_string_lossy())?);
             }
+            Some("--installer") if target.is_none() => {
+                installer = true;
+            }
+            Some("--tr-kbd") if target.is_none() => {
+                let value = iter
+                    .next()
+                    .ok_or(RuntimeError::MissingArgumentValue("--tr-kbd"))?;
+                let s = value.to_string_lossy();
+                tr_kbd = Some(
+                    TurkishKeyboardMode::parse(&s)
+                        .ok_or_else(|| RuntimeError::UnsupportedArgument(format!("--tr-kbd {s}")))?,
+                );
+            }
+            Some("--runner") if target.is_none() => {
+                let value = iter
+                    .next()
+                    .ok_or(RuntimeError::MissingArgumentValue("--runner"))?;
+                runner_override = Some(value.to_string_lossy().into_owned());
+            }
             Some("--kind") if target.is_none() => {
                 let value = iter
                     .next()
@@ -488,6 +578,7 @@ where
             kind_override,
             dry_run,
             prepare_only,
+            skip_prepare,
             install_runner,
             install_dxvk,
             no_splash,
@@ -498,6 +589,9 @@ where
             clientless,
             windowed,
             virtual_desktop,
+            installer,
+            tr_kbd,
+            runner_override,
         }),
         None if dry_run => Err(RuntimeError::MissingExecutablePath("--dry-run")),
         None if prepare_only => Err(RuntimeError::MissingExecutablePath("--prepare-only")),
@@ -548,7 +642,17 @@ pub fn build_launch_plan_with_options(
     host_env: &BTreeMap<String, String>,
     options: &LaunchOptions,
 ) -> Result<LaunchPlan, RuntimeError> {
-    let kind = resolve_target_kind(&target, kind_override)?;
+    let analysis = if target.exists() {
+        Some(analyze_target(&target))
+    } else {
+        None
+    };
+    let is_installer = options.installer || analysis.as_ref().is_some_and(|a| a.is_installer);
+    let kind = if is_installer && kind_override.is_none() {
+        TargetKind::SilkroadClient
+    } else {
+        resolve_target_kind(&target, kind_override)?
+    };
     let target_dir = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -560,7 +664,12 @@ pub fn build_launch_plan_with_options(
     let provision_paths = ProvisionPaths::from_data_root(layout.data_root.clone());
     let home_dir = host_env.get("HOME").map(PathBuf::from);
     let dxvk_bundle = discover_dxvk_bundle(host_env, home_dir.as_deref()).map(|b| b.root);
-    let mut wine = crate::provisioner::resolve_wine_runner(&provision_paths, host_env);
+    let mut wine = resolve_preferred_wine(&provision_paths, host_env, options.runner_override.as_deref());
+    let xkb_layouts = query_host_xkb_layouts();
+    let tr_kbd_mode = host_env
+        .get("SRO_TR_KEYBOARD_FIX")
+        .and_then(|v| TurkishKeyboardMode::parse(v))
+        .unwrap_or(options.tr_kbd_mode);
 
     let sessions_dir = sessions_dir_from_data_root(&layout.data_root);
     let session_snap = if options.prune_stale_sessions {
@@ -636,6 +745,32 @@ pub fn build_launch_plan_with_options(
     );
 
     let mut env = assemble_launch_env(&gpu, &layout, host_env);
+    apply_locale_and_keyboard_env(
+        &mut env,
+        host_env,
+        tr_kbd_mode,
+        host_has_turkish_utf8_locale(),
+        host_has_en_us_utf8_locale(),
+        is_turkish_primary_layout(&xkb_layouts),
+    );
+    if let Some(disk) = detect_primary_host_disk() {
+        apply_disk_env(&mut env, host_env, &disk);
+    }
+    if let Some(report) = &analysis {
+        if !report.profile.recommended_overrides.is_empty() {
+            let extra: Vec<(&str, &str)> = report
+                .profile
+                .recommended_overrides
+                .iter()
+                .map(|s| (s.as_str(), "n,b"))
+                .collect();
+            let existing = env.get("WINEDLLOVERRIDES").map(String::as_str);
+            env.insert(
+                "WINEDLLOVERRIDES".to_string(),
+                merge_dll_overrides(existing, &extra),
+            );
+        }
+    }
     apply_session_and_resource_env(
         &mut env,
         host_env,
@@ -649,20 +784,28 @@ pub fn build_launch_plan_with_options(
         },
     );
 
-    let injection = build_injection_plan(
-        kind,
-        &target,
-        &target_dir,
-        &layout.data_root,
-        &options.direct_client,
-        host_env,
-    )?;
+    let injection = if is_installer {
+        None
+    } else {
+        build_injection_plan(
+            kind,
+            &target,
+            &target_dir,
+            &layout.data_root,
+            &options.direct_client,
+            host_env,
+        )?
+    };
 
     Ok(LaunchPlan {
         kind,
         target,
         target_dir,
         args,
+        analysis,
+        is_installer,
+        tr_kbd_mode,
+        xkb_layouts,
         wine,
         wineserver,
         gpu,
@@ -684,6 +827,56 @@ pub fn build_launch_plan_with_options(
         injection,
         env,
     })
+}
+
+/// Lists available Wine runner directory names under `<data_root>/runners/` plus `"System"` if present.
+pub fn list_available_runners(host_env: &BTreeMap<String, String>) -> Vec<String> {
+    let mut out = vec!["Auto".to_string()];
+    if let Ok(paths) = ProvisionPaths::from_env(host_env) {
+        if let Ok(entries) = std::fs::read_dir(paths.runners_dir()) {
+            let mut names: Vec<String> = entries
+                .flatten()
+                .filter(|e| e.path().join("bin/wine").is_file())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            out.extend(names);
+        }
+    }
+    if crate::prefix::resolve_binary("wine", host_env).is_some() {
+        out.push("System".to_string());
+    }
+    out
+}
+
+fn resolve_preferred_wine(
+    provision_paths: &ProvisionPaths,
+    host_env: &BTreeMap<String, String>,
+    runner_override: Option<&str>,
+) -> Option<ResolvedWine> {
+    let req = runner_override
+        .or_else(|| host_env.get("SRO_RUNNER").map(String::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+    if let Some(name) = req {
+        if name.eq_ignore_ascii_case("system") {
+            return crate::prefix::resolve_binary("wine", host_env).map(|binary| ResolvedWine {
+                binary,
+                source: WineSource::System,
+                root: None,
+            });
+        }
+        let custom_root = provision_paths.runners_dir().join(name);
+        let custom_bin = custom_root.join("bin/wine");
+        if custom_bin.is_file() {
+            return Some(ResolvedWine {
+                binary: custom_bin,
+                source: WineSource::Managed,
+                root: Some(custom_root),
+            });
+        }
+    }
+    crate::provisioner::resolve_wine_runner(provision_paths, host_env)
 }
 
 fn resolve_target_kind(
@@ -737,6 +930,20 @@ pub fn assemble_launch_env(
             .get("DXVK_LOG_PATH")
             .cloned()
             .unwrap_or_else(|| "none".to_string()),
+    );
+    env.insert(
+        "DXVK_LOG_LEVEL".to_string(),
+        host_env
+            .get("DXVK_LOG_LEVEL")
+            .cloned()
+            .unwrap_or_else(|| "none".to_string()),
+    );
+    env.insert(
+        "WINEDEBUG".to_string(),
+        host_env
+            .get("WINEDEBUG")
+            .cloned()
+            .unwrap_or_else(|| "-all".to_string()),
     );
     env.insert("WINE_LARGE_ADDRESS_AWARE".to_string(), "1".to_string());
     env.insert(
@@ -943,6 +1150,7 @@ where
             kind_override,
             dry_run,
             prepare_only,
+            skip_prepare,
             install_runner,
             install_dxvk,
             no_splash,
@@ -953,9 +1161,12 @@ where
             clientless,
             windowed,
             virtual_desktop,
+            installer,
+            tr_kbd,
+            runner_override,
         } => {
             let host_env = collect_host_env();
-            let mut options = LaunchOptions {
+            let options = LaunchOptions {
                 direct_client: DirectClientRequest {
                     enabled: direct_client,
                     client_override,
@@ -966,324 +1177,454 @@ where
                 windowed,
                 virtual_desktop,
                 prune_stale_sessions: !dry_run,
+                installer,
+                skip_prepare,
+                tr_kbd_mode: tr_kbd.unwrap_or(TurkishKeyboardMode::Auto),
+                runner_override,
             };
-            let mut already_fell_back = false;
+            run_launch_with_callback(
+                target,
+                args,
+                kind_override,
+                dry_run,
+                prepare_only,
+                install_runner,
+                install_dxvk,
+                no_splash,
+                &host_env,
+                options,
+                &mut |_pct, _msg| {},
+            )
+        }
+    }
+}
 
-            loop {
-                let mut plan = build_launch_plan_with_options(
-                    target.clone(),
-                    args.clone(),
-                    kind_override,
-                    &host_env,
-                    &options,
-                )?;
+/// Runs a full Silkroad launch pipeline while reporting live `0..=100` progress to a callback
+/// (consumed by `sro-launcher`'s purple patch loading bar and `sro-splash` IPC).
+#[allow(clippy::too_many_arguments)]
+pub fn run_launch_with_callback(
+    target: PathBuf,
+    args: Vec<OsString>,
+    kind_override: Option<TargetKind>,
+    dry_run: bool,
+    prepare_only: bool,
+    install_runner: bool,
+    install_dxvk: bool,
+    no_splash: bool,
+    host_env: &BTreeMap<String, String>,
+    mut options: LaunchOptions,
+    on_progress: &mut dyn FnMut(u8, &str),
+) -> Result<String> {
+    let mut already_fell_back = false;
 
-                info!(
-                    component = Component::Runtime.as_str(),
-                    target = %plan.target.display(),
-                    kind = plan.kind.as_str(),
-                    hybrid = plan.gpu.is_hybrid,
-                    selected_gpu = %plan
-                        .gpu
-                        .selected
-                        .as_ref()
-                        .map(|g| g.display_name())
-                        .unwrap_or_else(|| "none".to_string()),
-                    server_prefix = %plan.layout.server_prefix.display(),
-                    attached_session = ?plan.attached_session.as_ref().map(|s| s.pid),
-                    direct_client = plan.injection.is_some(),
-                    clientless = plan.clientless,
-                    multi_session = plan.multi_session,
-                    already_fell_back,
-                    dry_run,
-                    prepare_only,
-                    "prepared Silkroad launch plan"
-                );
+    loop {
+        on_progress(5, "Analyzing PE headers & guard DLLs...");
+        let mut plan = build_launch_plan_with_options(
+            target.clone(),
+            args.clone(),
+            kind_override,
+            host_env,
+            &options,
+        )?;
+        if let Some(a) = &plan.analysis {
+            on_progress(
+                10,
+                &format!(
+                    "PE/DLL scan done ({} DLLs, {} ms): {}",
+                    a.scanned_dll_count,
+                    a.scan_duration_ms,
+                    a.guard_summary()
+                ),
+            );
+        }
 
-                if dry_run {
-                    return Ok(plan.format_summary("dry-run", None));
+        info!(
+            component = Component::Runtime.as_str(),
+            target = %plan.target.display(),
+            kind = plan.kind.as_str(),
+            is_installer = plan.is_installer,
+            hybrid = plan.gpu.is_hybrid,
+            selected_gpu = %plan
+                .gpu
+                .selected
+                .as_ref()
+                .map(|g| g.display_name())
+                .unwrap_or_else(|| "none".to_string()),
+            server_prefix = %plan.layout.server_prefix.display(),
+            attached_session = ?plan.attached_session.as_ref().map(|s| s.pid),
+            direct_client = plan.injection.is_some(),
+            clientless = plan.clientless,
+            multi_session = plan.multi_session,
+            already_fell_back,
+            dry_run,
+            prepare_only,
+            "prepared Silkroad launch plan"
+        );
+
+        if dry_run {
+            return Ok(plan.format_summary("dry-run", None));
+        }
+
+        let title = match plan.kind {
+            TargetKind::SilkroadBot => "Silkroad Bot",
+            _ if plan.is_installer => "Silkroad Setup",
+            _ => "Silkroad Online",
+        };
+        let server_label = plan
+            .target_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty() && s != ".");
+        let mut splash = SplashClient::maybe_spawn(
+            host_env,
+            no_splash || already_fell_back,
+            title,
+            server_label.as_deref(),
+        );
+
+        let gpu_name = plan
+            .gpu
+            .selected
+            .as_ref()
+            .map(|g| g.display_name())
+            .unwrap_or_else(|| "Default renderer".to_string());
+        on_progress(15, &format!("GPU: {gpu_name} ({})", plan.gpu.sync_mode.as_str()));
+        splash.progress(
+            "gpu",
+            Some(15),
+            format!("GPU selected: {gpu_name}"),
+            Some(format!("Sync: {}", plan.gpu.sync_mode.as_str())),
+        );
+
+        let provision_paths = ProvisionPaths::from_data_root(plan.layout.data_root.clone());
+
+        if install_runner || plan.wine.is_none() {
+            on_progress(25, "Checking portable Wine runner...");
+            splash.progress(
+                "wine",
+                Some(25),
+                "Checking portable Wine runner...",
+                None,
+            );
+            let mut reporter = SplashProgressReporter::new(&mut splash);
+            let resolved = match ensure_wine_runner(
+                &provision_paths,
+                host_env,
+                install_runner,
+                &mut reporter,
+            ) {
+                Ok(r) => r,
+                Err(err) => {
+                    splash.fail(err.to_string());
+                    return Err(err.into());
                 }
-
-                let title = match plan.kind {
-                    TargetKind::SilkroadBot => "Silkroad Bot",
-                    _ => "Silkroad Online",
-                };
-                let server_label = plan
-                    .target_dir
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .filter(|s| !s.is_empty() && s != ".");
-                let mut splash = SplashClient::maybe_spawn(
-                    &host_env,
-                    no_splash || already_fell_back,
-                    title,
-                    server_label.as_deref(),
-                );
-
-                let gpu_name = plan
-                    .gpu
-                    .selected
-                    .as_ref()
-                    .map(|g| g.display_name())
-                    .unwrap_or_else(|| "Default renderer".to_string());
-                splash.progress(
-                    "gpu",
-                    Some(12),
-                    format!("GPU selected: {gpu_name}"),
-                    Some(format!("Sync: {}", plan.gpu.sync_mode.as_str())),
-                );
-
-                let provision_paths = ProvisionPaths::from_data_root(plan.layout.data_root.clone());
-
-                if install_runner || plan.wine.is_none() {
-                    splash.progress(
-                        "wine",
-                        Some(25),
-                        "Checking portable Wine runner...",
-                        None,
-                    );
-                    let mut reporter = SplashProgressReporter::new(&mut splash);
-                    let resolved = match ensure_wine_runner(
-                        &provision_paths,
-                        &host_env,
-                        install_runner,
-                        &mut reporter,
-                    ) {
-                        Ok(r) => r,
-                        Err(err) => {
-                            splash.fail(err.to_string());
-                            return Err(err.into());
-                        }
-                    };
-                    if plan.attached_session.is_none() {
-                        plan.wineserver =
-                            resolve_wineserver_binary(Some(&resolved.binary), &host_env);
-                        if let Some(ws) = &plan.wineserver {
-                            if !host_env.contains_key("WINESERVER") {
-                                plan.env.insert(
-                                    "WINESERVER".to_string(),
-                                    ws.to_string_lossy().into_owned(),
-                                );
-                            }
-                        }
+            };
+            if plan.attached_session.is_none() {
+                plan.wineserver = resolve_wineserver_binary(Some(&resolved.binary), host_env);
+                if let Some(ws) = &plan.wineserver {
+                    if !host_env.contains_key("WINESERVER") {
+                        plan.env
+                            .insert("WINESERVER".to_string(), ws.to_string_lossy().into_owned());
                     }
-                    plan.wine = Some(resolved);
                 }
-
-                if install_dxvk || plan.dxvk_bundle.is_none() {
-                    splash.progress("dxvk", Some(50), "Checking DXVK Vulkan layer...", None);
-                    let mut reporter = SplashProgressReporter::new(&mut splash);
-                    match ensure_dxvk(&provision_paths, &host_env, install_dxvk, &mut reporter) {
-                        Ok(dir) => plan.dxvk_bundle = Some(dir),
-                        Err(err) if !install_dxvk => {
-                            warn!(error = %err, "automatic DXVK provisioning failed; continuing without DXVK bundle");
-                        }
-                        Err(err) => {
-                            splash.fail(err.to_string());
-                            return Err(err.into());
-                        }
-                    }
-                }
-
-                let prep = if plan.attached_session.is_some()
-                    && plan.kind == TargetKind::SilkroadBot
-                {
-                    splash.progress(
-                        "session",
-                        Some(80),
-                        "Joining active Silkroad wineserver session...",
-                        Some(plan.layout.server_prefix.display().to_string()),
-                    );
-                    std::fs::create_dir_all(&plan.layout.dxvk_cache_dir)?;
-                    let dxvk_conf_updated =
-                        plan.dxvk_config.write_to(&plan.dxvk_conf_target_path)?;
-                    PrefixPrepReport {
-                        base_prefix_initialized: false,
-                        dxvk_bundle: plan.dxvk_bundle.clone(),
-                        dxvk_dlls_installed: 0,
-                        winetricks_applied: Vec::new(),
-                        server_prefix_created: false,
-                        dxvk_conf_updated,
-                        registry_overrides_updated: false,
-                    }
-                } else {
-                    splash.progress(
-                        "prefix",
-                        Some(80),
-                        "Preparing Wine prefix and dxvk.conf...",
-                        Some("d3d9=n,b · GPL enabled".to_string()),
-                    );
-                    let wine_bin_ref = plan.wine.as_ref().map(|w| w.binary.as_path());
-                    let mut prep = match prepare_prefixes(
-                        &plan.layout,
-                        &plan.dxvk_config,
-                        &host_env,
-                        wine_bin_ref,
-                        !prepare_only,
-                        plan.borderless,
-                    ) {
-                        Ok(p) => p,
-                        Err(err) => {
-                            splash.fail(err.to_string());
-                            return Err(err.into());
-                        }
-                    };
-                    if plan.dxvk_conf_target_path != plan.layout.dxvk_conf_path {
-                        prep.dxvk_conf_updated |=
-                            plan.dxvk_config.write_to(&plan.dxvk_conf_target_path)?;
-                    }
-                    prep
-                };
-
-                if prepare_only {
-                    splash.finish(Some("Environment ready".to_string()));
-                    return Ok(plan.format_summary("prepare-only", Some(&prep)));
-                }
-
-                if plan
-                    .injection
-                    .as_ref()
-                    .is_some_and(|inj| inj.injector_binary.is_none())
-                {
-                    splash.fail(RuntimeError::InjectorNotFound.to_string());
-                    return Err(RuntimeError::InjectorNotFound.into());
-                }
-
-                let wine_bin = match plan.wine.as_ref().map(|w| w.binary.as_path()) {
-                    Some(bin) => bin,
-                    None => {
-                        splash.fail(RuntimeError::WineNotFound.to_string());
-                        return Err(RuntimeError::WineNotFound.into());
-                    }
-                };
-                if plan.dxvk_bundle.is_none() {
-                    warn!("DXVK bundle not installed; Wine will fall back to builtin d3d9 if native d3d9.dll is absent");
-                }
-
-                let exe_label = plan
-                    .injection
-                    .as_ref()
-                    .and_then(|inj| inj.client_exe.file_name())
-                    .or_else(|| plan.target.file_name())
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "Silkroad.exe".to_string());
-                splash.progress(
-                    "launch",
-                    Some(96),
-                    format!("Launching {exe_label}..."),
-                    Some(format!("Wine: {}", wine_bin.display())),
-                );
-
-                let mut session_record = SessionRecord {
-                    version: SESSION_SCHEMA_VERSION.to_string(),
-                    pid: std::process::id(),
-                    child_pid: None,
-                    kind: plan.kind,
-                    server_id: plan.layout.server_id.clone(),
-                    target: plan.target.clone(),
-                    target_dir: plan.target_dir.clone(),
-                    wineprefix: plan.layout.server_prefix.clone(),
-                    wineserver: plan.wineserver.clone(),
-                    wine_bin: Some(wine_bin.to_path_buf()),
-                    sync_mode: plan.gpu.sync_mode,
-                    winentsync: plan.env.get("WINENTSYNC").map(String::as_str) == Some("1"),
-                    winefsync: plan.env.get("WINEFSYNC").map(String::as_str) == Some("1"),
-                    wineesync: plan.env.get("WINEESYNC").map(String::as_str) == Some("1"),
-                    clientless: plan.clientless,
-                    started_at_secs: current_unix_secs(),
-                };
-                let mut session_guard = register_session(&plan.sessions_dir, &session_record)?;
-
-                // Monitor launcher stderr for SRChromium Vulkan apiVersion=0 crashes so we can
-                // perform a single automatic fallback to `--direct-client` (`sro-injector.exe`).
-                let monitor_srchromium = plan.kind == TargetKind::SilkroadClient
-                    && plan.injection.is_none()
-                    && !already_fell_back;
-                let mut cmd = build_game_command(&plan, wine_bin);
-                if monitor_srchromium {
-                    cmd.stderr(Stdio::piped());
-                }
-
-                let mut child = match cmd.spawn() {
-                    Ok(child) => child,
-                    Err(source) => {
-                        session_guard.cleanup();
-                        let err = RuntimeError::SpawnFailed {
-                            wine: wine_bin.to_path_buf(),
-                            source,
-                        };
-                        splash.fail(err.to_string());
-                        return Err(err.into());
-                    }
-                };
-                let _ = update_session_child_pid(&session_guard, &mut session_record, child.id());
-
-                let srchromium_detected = Arc::new(AtomicBool::new(false));
-                let stderr_handle = if monitor_srchromium {
-                    child.stderr.take().map(|pipe| {
-                        let flag = Arc::clone(&srchromium_detected);
-                        thread::spawn(move || {
-                            let mut reader = BufReader::new(pipe);
-                            let mut line = String::new();
-                            let mut host_stderr = std::io::stderr();
-                            while let Ok(n) = reader.read_line(&mut line) {
-                                if n == 0 {
-                                    break;
-                                }
-                                if is_srchromium_vulkan_error(&line) {
-                                    flag.store(true, Ordering::Relaxed);
-                                }
-                                let _ = host_stderr.write_all(line.as_bytes());
-                                line.clear();
-                            }
-                        })
-                    })
-                } else {
-                    None
-                };
-
-                // Close and reap `sro-splash` immediately once the game process starts (0 MB resident UI).
-                splash.finish(Some("Game launched".to_string()));
-
-                info!(
-                    pid = child.id(),
-                    target = %plan.target.display(),
-                    "launched game process; sleeping on waitpid (0% CPU)"
-                );
-
-                // Blocks inside kernel waitpid(2) with zero polling or background CPU usage.
-                let status = child.wait()?;
-                if let Some(handle) = stderr_handle {
-                    let _ = handle.join();
-                }
-                session_guard.cleanup();
-                shutdown_wineserver_if_last_session(
-                    &plan.sessions_dir,
-                    &plan.layout.server_prefix,
-                    plan.wineserver.as_deref(),
-                    &plan.env,
-                );
-
-                if monitor_srchromium && srchromium_detected.load(Ordering::Relaxed) {
-                    warn!(
-                        target = %plan.target.display(),
-                        "detected SRChromium.dll Vulkan apiVersion=0 crash; retrying once in --direct-client mode"
-                    );
-                    eprintln!(
-                        "[sro-runtime] SRChromium.dll Vulkan apiVersion=0 hatası tespit edildi; --direct-client (sro-injector.exe) moduna otomatik geçiliyor..."
-                    );
-                    already_fell_back = true;
-                    options.direct_client.enabled = true;
-                    continue;
-                }
-
-                if !status.success() {
-                    let code = status.code().unwrap_or(1);
-                    return Err(RuntimeError::GameExitedNonZero(code).into());
-                }
-
-                return Ok(format!("exited cleanly: {}", plan.target.display()));
             }
+            plan.wine = Some(resolved);
+        }
+
+        if install_dxvk || plan.dxvk_bundle.is_none() {
+            on_progress(42, "Checking DXVK Vulkan layer...");
+            splash.progress("dxvk", Some(42), "Checking DXVK Vulkan layer...", None);
+            let mut reporter = SplashProgressReporter::new(&mut splash);
+            match ensure_dxvk(&provision_paths, host_env, install_dxvk, &mut reporter) {
+                Ok(dir) => plan.dxvk_bundle = Some(dir),
+                Err(err) if !install_dxvk => {
+                    warn!(error = %err, "automatic DXVK provisioning failed; continuing without DXVK bundle");
+                }
+                Err(err) => {
+                    splash.fail(err.to_string());
+                    return Err(err.into());
+                }
+            }
+        }
+
+        let prep = if (plan.attached_session.is_some() && plan.kind == TargetKind::SilkroadBot)
+            || (options.skip_prepare && !prepare_only && plan.layout.server_prefix.join("system.reg").is_file())
+        {
+            on_progress(80, "Joining active Silkroad wineserver session...");
+            splash.progress(
+                "session",
+                Some(80),
+                "Joining active Silkroad wineserver session...",
+                Some(plan.layout.server_prefix.display().to_string()),
+            );
+            std::fs::create_dir_all(&plan.layout.dxvk_cache_dir)?;
+            let dxvk_conf_updated = plan.dxvk_config.write_to(&plan.dxvk_conf_target_path)?;
+            PrefixPrepReport {
+                base_prefix_initialized: false,
+                dxvk_bundle: plan.dxvk_bundle.clone(),
+                dxvk_dlls_installed: 0,
+                winetricks_applied: Vec::new(),
+                server_prefix_created: false,
+                dxvk_conf_updated,
+                registry_overrides_updated: false,
+                core_fonts_present: 0,
+                core_fonts_copied: 0,
+                storage_pnp_updated: false,
+                cleartype_updated: false,
+                acpi_status: None,
+                disk_model: None,
+            }
+        } else {
+            on_progress(55, "Preparing prefix, Core Fonts, ACPI & NVMe registry...");
+            splash.progress(
+                "prefix",
+                Some(55),
+                "Preparing Wine prefix, fonts & Anti-VM...",
+                Some("d3d9=n,b · GPL · ClearType".to_string()),
+            );
+            let wine_bin_ref = plan.wine.as_ref().map(|w| w.binary.as_path());
+            let mut forward_cb = ForwardCallbackReporter {
+                splash: &mut splash,
+                on_progress: &mut *on_progress,
+            };
+            let mut prep = match prepare_prefixes_with_progress(
+                &plan.layout,
+                &plan.dxvk_config,
+                host_env,
+                wine_bin_ref,
+                !prepare_only,
+                plan.borderless,
+                plan.analysis.as_ref(),
+                &mut forward_cb,
+            ) {
+                Ok(p) => p,
+                Err(err) => {
+                    splash.fail(err.to_string());
+                    return Err(err.into());
+                }
+            };
+            if plan.dxvk_conf_target_path != plan.layout.dxvk_conf_path {
+                prep.dxvk_conf_updated |=
+                    plan.dxvk_config.write_to(&plan.dxvk_conf_target_path)?;
+            }
+            prep
+        };
+
+        if prepare_only {
+            on_progress(100, "Environment ready");
+            splash.finish(Some("Environment ready".to_string()));
+            return Ok(plan.format_summary("prepare-only", Some(&prep)));
+        }
+
+        if plan
+            .injection
+            .as_ref()
+            .is_some_and(|inj| inj.injector_binary.is_none())
+        {
+            splash.fail(RuntimeError::InjectorNotFound.to_string());
+            return Err(RuntimeError::InjectorNotFound.into());
+        }
+
+        let wine_bin = match plan.wine.as_ref().map(|w| w.binary.as_path()) {
+            Some(bin) => bin,
+            None => {
+                splash.fail(RuntimeError::WineNotFound.to_string());
+                return Err(RuntimeError::WineNotFound.into());
+            }
+        };
+        if plan.dxvk_bundle.is_none() {
+            warn!("DXVK bundle not installed; Wine will fall back to builtin d3d9 if native d3d9.dll is absent");
+        }
+
+        let home_dir = host_env.get("HOME").map(PathBuf::from);
+        let watch_roots = installer_watch_roots(&plan.layout.server_prefix, home_dir.as_deref());
+        let pre_install_dirs = if plan.is_installer {
+            on_progress(92, "Running installer in managed prefix...");
+            snapshot_game_dirs(&watch_roots)
+        } else {
+            std::collections::BTreeSet::new()
+        };
+
+        let exe_label = plan
+            .injection
+            .as_ref()
+            .and_then(|inj| inj.client_exe.file_name())
+            .or_else(|| plan.target.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Silkroad.exe".to_string());
+        on_progress(96, &format!("Launching {exe_label}..."));
+        splash.progress(
+            "launch",
+            Some(96),
+            format!("Launching {exe_label}..."),
+            Some(format!("Wine: {}", wine_bin.display())),
+        );
+
+        let _xkb_guard = XkbGroupGuard::maybe_switch_to_us(plan.tr_kbd_mode, &plan.xkb_layouts);
+
+        let mut session_record = SessionRecord {
+            version: SESSION_SCHEMA_VERSION.to_string(),
+            pid: std::process::id(),
+            child_pid: None,
+            kind: plan.kind,
+            server_id: plan.layout.server_id.clone(),
+            target: plan.target.clone(),
+            target_dir: plan.target_dir.clone(),
+            wineprefix: plan.layout.server_prefix.clone(),
+            wineserver: plan.wineserver.clone(),
+            wine_bin: Some(wine_bin.to_path_buf()),
+            sync_mode: plan.gpu.sync_mode,
+            winentsync: plan.env.get("WINENTSYNC").map(String::as_str) == Some("1"),
+            winefsync: plan.env.get("WINEFSYNC").map(String::as_str) == Some("1"),
+            wineesync: plan.env.get("WINEESYNC").map(String::as_str) == Some("1"),
+            clientless: plan.clientless,
+            started_at_secs: current_unix_secs(),
+        };
+        let mut session_guard = register_session(&plan.sessions_dir, &session_record)?;
+
+        let is_client_exe = plan
+            .target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.to_ascii_lowercase())
+            .is_some_and(|n| n.contains("client"));
+        let monitor_stderr =
+            plan.kind == TargetKind::SilkroadClient && !already_fell_back && !plan.is_installer;
+        let monitor_srchromium = monitor_stderr && plan.injection.is_none() && !is_client_exe;
+        let mut cmd = build_game_command(&plan, wine_bin);
+        if monitor_stderr {
+            cmd.stderr(Stdio::piped());
+        }
+
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(source) => {
+                session_guard.cleanup();
+                let err = RuntimeError::SpawnFailed {
+                    wine: wine_bin.to_path_buf(),
+                    source,
+                };
+                splash.fail(err.to_string());
+                return Err(err.into());
+            }
+        };
+        let _ = update_session_child_pid(&session_guard, &mut session_record, child.id());
+
+        let srchromium_detected = Arc::new(AtomicBool::new(false));
+        let stderr_buf = Arc::new(Mutex::new(String::new()));
+        let stderr_handle = if monitor_stderr {
+            child.stderr.take().map(|pipe| {
+                let flag = Arc::clone(&srchromium_detected);
+                let captured = Arc::clone(&stderr_buf);
+                thread::spawn(move || {
+                    let mut reader = BufReader::new(pipe);
+                    let mut line = String::new();
+                    let mut host_stderr = std::io::stderr();
+                    while let Ok(n) = reader.read_line(&mut line) {
+                        if n == 0 {
+                            break;
+                        }
+                        if monitor_srchromium && is_srchromium_vulkan_error(&line) {
+                            flag.store(true, Ordering::Relaxed);
+                        }
+                        if let Ok(mut buf) = captured.lock() {
+                            if buf.len() < 64 * 1024 {
+                                buf.push_str(&line);
+                            }
+                        }
+                        let _ = host_stderr.write_all(line.as_bytes());
+                        line.clear();
+                    }
+                })
+            })
+        } else {
+            None
+        };
+
+        on_progress(100, &format!("Running {exe_label}"));
+        splash.finish(Some("Game launched".to_string()));
+
+        info!(
+            pid = child.id(),
+            target = %plan.target.display(),
+            "launched game process; sleeping on waitpid (0% CPU)"
+        );
+
+        // Blocks inside kernel waitpid(2) with zero polling or background CPU usage.
+        let launched_at = std::time::Instant::now();
+        let status = child.wait()?;
+        if let Some(handle) = stderr_handle {
+            let _ = handle.join();
+        }
+        session_guard.cleanup();
+        shutdown_wineserver_if_last_session(
+            &plan.sessions_dir,
+            &plan.layout.server_prefix,
+            plan.wineserver.as_deref(),
+            &plan.env,
+        );
+
+        if plan.is_installer && status.success() {
+            if let Some(installed_exe) = find_new_installed_game_exe(&pre_install_dirs, &watch_roots)
+            {
+                if let Some(cfg_path) = LauncherConfig::default_path(host_env) {
+                    let _ = record_installed_profile(&cfg_path, &installed_exe);
+                }
+                return Ok(format!(
+                    "installer completed; profile saved: {}",
+                    installed_exe.display()
+                ));
+            }
+        }
+
+        if let Ok(log_text) = stderr_buf.lock() {
+            let missing = parse_wine_loaddll_errors(&log_text);
+            for item in missing {
+                if let Some(hint) = item.hint {
+                    warn!(dll = %item.dll_name, hint, "missing runtime DLL reported by Wine");
+                } else {
+                    warn!(dll = %item.dll_name, "missing DLL reported by Wine");
+                }
+            }
+        }
+
+        if monitor_srchromium
+            && srchromium_detected.load(Ordering::Relaxed)
+            && !status.success()
+            && launched_at.elapsed() < std::time::Duration::from_secs(20)
+        {
+            warn!(
+                target = %plan.target.display(),
+                "detected SRChromium.dll Vulkan apiVersion=0 crash; retrying once in --direct-client mode"
+            );
+            eprintln!(
+                "[sro-runtime] SRChromium.dll Vulkan apiVersion=0 hatası tespit edildi; --direct-client (sro-injector.exe) moduna otomatik geçiliyor..."
+            );
+            already_fell_back = true;
+            options.direct_client.enabled = true;
+            continue;
+        }
+
+        if !status.success() {
+            let code = status.code().unwrap_or(1);
+            return Err(RuntimeError::GameExitedNonZero(code).into());
+        }
+
+        return Ok(format!("exited cleanly: {}", plan.target.display()));
+    }
+}
+
+struct ForwardCallbackReporter<'a> {
+    splash: &'a mut SplashClient,
+    on_progress: &'a mut dyn FnMut(u8, &str),
+}
+
+impl ProgressReporter for ForwardCallbackReporter<'_> {
+    fn report(&mut self, event: &crate::provisioner::ProvisionProgress) {
+        let pct = event.percent.unwrap_or(55);
+        (self.on_progress)(pct, &event.message);
+        if self.splash.is_active() {
+            self.splash.send(&crate::splash::provision_event_to_splash(event));
         }
     }
 }
@@ -1331,6 +1672,7 @@ mod tests {
                 kind_override: Some(TargetKind::SilkroadClient),
                 dry_run: true,
                 prepare_only: false,
+                skip_prepare: false,
                 install_runner: false,
                 install_dxvk: false,
                 no_splash: false,
@@ -1341,6 +1683,9 @@ mod tests {
                 clientless: false,
                 windowed: true,
                 virtual_desktop: None,
+                installer: false,
+                tr_kbd: None,
+                runner_override: None,
             }
         );
 
@@ -1366,6 +1711,7 @@ mod tests {
                 kind_override: None,
                 dry_run: false,
                 prepare_only: false,
+                skip_prepare: false,
                 install_runner: false,
                 install_dxvk: false,
                 no_splash: false,
@@ -1379,6 +1725,9 @@ mod tests {
                 clientless: true,
                 windowed: true,
                 virtual_desktop: Some("640x480".to_string()),
+                installer: false,
+                tr_kbd: None,
+                runner_override: None,
             }
         );
 
@@ -1530,6 +1879,10 @@ mod tests {
             target: PathBuf::from("/games/Golden Online/Silkroad.exe"),
             target_dir: PathBuf::from("/games/Golden Online"),
             args: vec![OsString::from("/0"), OsString::from("two words")],
+            analysis: None,
+            is_installer: false,
+            tr_kbd_mode: TurkishKeyboardMode::Auto,
+            xkb_layouts: Vec::new(),
             wine: Some(ResolvedWine {
                 binary: PathBuf::from("/usr/bin/wine"),
                 source: crate::provisioner::WineSource::System,
@@ -1615,6 +1968,7 @@ mod tests {
             windowed: true,
             virtual_desktop: Some("640x480".to_string()),
             prune_stale_sessions: false,
+            ..Default::default()
         };
         let plan =
             build_launch_plan_with_options(launcher, Vec::new(), None, &env, &options).unwrap();

@@ -47,6 +47,7 @@ const EXCLUDED_DLL_PREFIXES: &[&str] = &[
     "for_launcher",
     "for_replacer",
     "srchromium",
+    "srwb",
     "discord_game_sdk",
     "dbghelp",
     "fmod",
