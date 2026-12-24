@@ -5,7 +5,7 @@ umask 022
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-OUTPUT="$REPO_ROOT/dist/SilkroadLinuxRuntime-x86_64.AppImage"
+OUTPUT=""
 APPDIR="$REPO_ROOT/target/appimage/AppDir"
 SKIP_BUILD=0
 NO_DOWNLOAD=0
@@ -29,7 +29,7 @@ Usage: packaging/appimage/build-appimage.sh [options]
 
 Options:
   --skip-build       Use existing release binaries in target/
-  --output <path>    Output AppImage path (default: dist/SilkroadLinuxRuntime-x86_64.AppImage)
+  --output <path>    Output AppImage path (default: dist/silkroad-linux-runtime-<version>-x86_64.appimage)
   --appdir <path>    Staging AppDir path (default: target/appimage/AppDir)
   --no-download      Fail instead of downloading appimagetool
   --no-strip         Skip stripping ELF binaries before packaging
@@ -150,6 +150,7 @@ find_appimagetool() {
 }
 
 VERSION="$(read_version)"
+OUTPUT="${OUTPUT:-$REPO_ROOT/dist/silkroad-linux-runtime-${VERSION}-x86_64.appimage}"
 echo "Building Silkroad Linux Runtime AppImage v${VERSION} (x86_64)..."
 
 if [ "$SKIP_BUILD" -eq 0 ]; then
@@ -192,6 +193,7 @@ install -m 0644 "$INJECTOR_SRC" "$APPDIR/usr/bin/sro-injector.exe"
 install -m 0755 "$APPRUN_SRC" "$APPDIR/AppRun"
 install -m 0644 "$DESKTOP_SRC" "$APPDIR/silkroad-linux-runtime.desktop"
 install -m 0644 "$DESKTOP_SRC" "$APPDIR/usr/share/applications/silkroad-linux-runtime.desktop"
+install -Dm644 "$REPO_ROOT/packaging/linux/silkroad-linux-runtime.appdata.xml" "$APPDIR/usr/share/metainfo/silkroad-linux-runtime.appdata.xml"
 install -m 0644 "$ICON_SRC" "$APPDIR/silkroad-linux-runtime.png"
 install -m 0644 "$ICON_SRC" "$APPDIR/usr/share/icons/hicolor/256x256/apps/silkroad-linux-runtime.png"
 ln -sf silkroad-linux-runtime.png "$APPDIR/.DirIcon"

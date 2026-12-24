@@ -12,12 +12,12 @@ jobs:
   build-and-test:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install system build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y mingw-w64 desktop-file-utils file
+          sudo apt-get install -y mingw-w64 desktop-file-utils file appstream
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -26,7 +26,7 @@ jobs:
           targets: i686-pc-windows-gnu
 
       - name: Cache Cargo artifacts
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/bin/
@@ -50,9 +50,10 @@ jobs:
 
       - name: Validate scripts and binaries
         run: |
-          bash -n scripts/install.sh packaging/appimage/build-appimage.sh packaging/deb/build-deb.sh packaging/arch-bin/PKGBUILD
+          bash -n scripts/install.sh packaging/appimage/build-appimage.sh packaging/deb/build-deb.sh
           desktop-file-validate packaging/linux/*.desktop
           sh -n packaging/appimage/AppRun
+          appstreamcli validate --no-net packaging/linux/silkroad-linux-runtime.appdata.xml
           ./target/release/sro-launcher --version
           ./target/release/sro-runtime --version
           ./target/release/sro-router --version

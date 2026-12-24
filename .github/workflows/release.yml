@@ -16,12 +16,12 @@ jobs:
   package-and-release:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install build and packaging tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y mingw-w64 desktop-file-utils dpkg file squashfs-tools curl
+          sudo apt-get install -y mingw-w64 desktop-file-utils dpkg file squashfs-tools curl appstream
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -30,7 +30,7 @@ jobs:
           targets: i686-pc-windows-gnu
 
       - name: Cache Cargo artifacts
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/bin/
@@ -70,8 +70,8 @@ jobs:
         run: |
           ./packaging/appimage/build-appimage.sh \
             --skip-build \
-            --output dist/SilkroadLinuxRuntime-x86_64.AppImage
-          APPIMAGE_EXTRACT_AND_RUN=1 ./dist/SilkroadLinuxRuntime-x86_64.AppImage --version
+            --output "dist/silkroad-linux-runtime-${{ steps.meta.outputs.version }}-x86_64.appimage"
+          APPIMAGE_EXTRACT_AND_RUN=1 "./dist/silkroad-linux-runtime-${{ steps.meta.outputs.version }}-x86_64.appimage" --version
 
       - name: Build Debian package
         run: |
@@ -90,31 +90,24 @@ jobs:
           install -m 0755 target/release/sro-runtime "$STAGE/"
           install -m 0755 target/release/sro-router "$STAGE/"
           install -m 0755 target/release/sro-splash "$STAGE/"
+          strip --strip-unneeded "$STAGE"/sro-{launcher,runtime,router,splash}
           install -m 0644 target/i686-pc-windows-gnu/release/sro-injector.exe "$STAGE/"
           install -m 0644 LICENSE README.md README.tr.md "$STAGE/"
           install -m 0644 crates/sro-launcher/assets/LICENSE-JellyBitz-SilkroadLauncher.txt "$STAGE/"
           install -m 0755 scripts/install.sh "$STAGE/"
           install -m 0644 packaging/linux/*.desktop "$STAGE/"
           install -m 0644 crates/sro-launcher/assets/app_icon.png "$STAGE/silkroad-linux-runtime.png"
+          install -m 0644 packaging/linux/silkroad-linux-runtime.appdata.xml "$STAGE/"
           tar -C target/tarball -czf "dist/silkroad-linux-runtime-${VER}-x86_64-linux.tar.gz" \
             "silkroad-linux-runtime-${VER}-x86_64-linux"
 
       - name: Generate SHA256SUMS
         run: |
           cd dist
-          sha256sum SilkroadLinuxRuntime-x86_64.AppImage *.deb *.tar.gz > SHA256SUMS
-          cat SHA256SUMS
+          sha256sum *.appimage *.deb *.tar.gz > sha256sums.txt
+          cat sha256sums.txt
 
-      - name: Generate AUR PKGBUILD
-        run: |
-          VER="${{ steps.meta.outputs.version }}"
-          SUM="$(sha256sum "dist/silkroad-linux-runtime-${VER}-x86_64-linux.tar.gz" | cut -d' ' -f1)"
-          sed -e "s/^pkgver=.*/pkgver=${VER}/" \
-              -e "s/^sha256sums=.*/sha256sums=('${SUM}')/" \
-              -e "s|^url=.*|url=\"https://github.com/${GITHUB_REPOSITORY}\"|" \
-              packaging/arch-bin/PKGBUILD > dist/PKGBUILD
-
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist
           path: dist/
@@ -126,32 +119,27 @@ jobs:
     runs-on: ubuntu-24.04
     container: archlinux:base-devel
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: dist
           path: dist
 
-      - name: Build and install the package with makepkg
+      - name: Install runtime libraries
         run: |
-          pacman -Syu --noconfirm namcap desktop-file-utils
-          useradd -m builder
-          echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
-          mkdir /tmp/pkg
-          cp dist/PKGBUILD dist/*-x86_64-linux.tar.gz /tmp/pkg/
-          chown -R builder /tmp/pkg
-          cd /tmp/pkg
-          sudo -u builder makepkg --syncdeps --install --noconfirm
-          sudo -u builder makepkg --printsrcinfo > "$GITHUB_WORKSPACE/dist/.SRCINFO"
-          namcap PKGBUILD ./*.pkg.tar.zst
+          pacman -Syu --noconfirm --needed \
+            curl tar xz vulkan-icd-loader libx11 libxext libxcomposite libxcursor \
+            libxfixes libxi libxinerama libxrandr libxrender libgl fontconfig \
+            freetype2 alsa-lib libpulse systemd-libs
 
-      - name: Smoke test the installed files
+      - name: Smoke test the release tarball
         run: |
+          tar -C /tmp -xzf dist/*-x86_64-linux.tar.gz
+          cd /tmp/silkroad-linux-runtime-*-x86_64-linux
           for bin in sro-launcher sro-runtime sro-router sro-splash; do
-            "$bin" --version
+            "./$bin" --version
           done
-          test -f /usr/share/silkroad-linux-runtime/sro-injector.exe
-          desktop-file-validate /usr/share/applications/silkroad-linux-runtime.desktop \
-            /usr/share/applications/sro-router.desktop
+          test -f sro-injector.exe
+        shell: bash
 
       - name: Check that wine-sro-custom finds its libraries on Arch
         run: |
@@ -167,16 +155,6 @@ jobs:
           fi
         shell: bash
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: aur
-          path: |
-            dist/PKGBUILD
-            dist/.SRCINFO
-          include-hidden-files: true
-          if-no-files-found: error
-          retention-days: 3
-
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: verify-arch
@@ -184,18 +162,17 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: dist
           path: dist
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: |
-            dist/SilkroadLinuxRuntime-x86_64.AppImage
+            dist/*.appimage
             dist/*.deb
             dist/*.tar.gz
-            dist/SHA256SUMS
-            dist/PKGBUILD
+            dist/sha256sums.txt
           generate_release_notes: true

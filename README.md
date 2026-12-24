@@ -43,8 +43,8 @@ Prebuilt binaries, nothing to compile and no `multilib` needed. Use any AUR help
 **AppImage**: download it from [Releases](https://github.com/halillcam/silkroad-linux-runtime/releases/latest). Wine and Vulkan drivers must be installed.
 
 ```bash
-chmod +x SilkroadLinuxRuntime-x86_64.AppImage
-./SilkroadLinuxRuntime-x86_64.AppImage
+chmod +x silkroad-linux-runtime-*-x86_64.appimage
+./silkroad-linux-runtime-*-x86_64.appimage
 ```
 
 **Debian, Ubuntu, Linux Mint**: download the `.deb` from [Releases](https://github.com/halillcam/silkroad-linux-runtime/releases/latest).
@@ -179,6 +179,11 @@ cargo build --release -p sro-injector --target i686-pc-windows-gnu
 ```
 
 Pull requests are welcome. Please make sure tests and clippy pass. Pushing a `v*` tag that matches `Cargo.toml` runs the [release workflow](.github/workflows/release.yml), which verifies the package on Arch Linux before publishing.
+
+## Developers
+
+- [DeveloperNatanz](https://github.com/halillcam): lead developer
+- [fr0stb1rd](https://fr0stb1rd.gitlab.io)
 
 ## License
 

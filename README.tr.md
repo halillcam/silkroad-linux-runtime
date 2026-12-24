@@ -43,8 +43,8 @@ Hazır ikililer kurulur; derleme ve `multilib` gerekmez. İstediğiniz AUR yard�
 **AppImage**: [Sürümler](https://github.com/halillcam/silkroad-linux-runtime/releases/latest) sayfasından indirin. Wine ve Vulkan sürücüleri kurulu olmalıdır.
 
 ```bash
-chmod +x SilkroadLinuxRuntime-x86_64.AppImage
-./SilkroadLinuxRuntime-x86_64.AppImage
+chmod +x silkroad-linux-runtime-*-x86_64.appimage
+./silkroad-linux-runtime-*-x86_64.appimage
 ```
 
 **Debian, Ubuntu, Linux Mint**: [Sürümler](https://github.com/halillcam/silkroad-linux-runtime/releases/latest) sayfasından `.deb` dosyasını indirin.
@@ -179,6 +179,11 @@ cargo build --release -p sro-injector --target i686-pc-windows-gnu
 ```
 
 Pull request’lere açığız; testlerin ve clippy’nin geçtiğinden emin olun. `Cargo.toml` ile eşleşen bir `v*` etiketi gönderildiğinde [release workflow](.github/workflows/release.yml) çalışır ve yayından önce paketi Arch Linux’ta doğrular.
+
+## Geliştiriciler
+
+- [DeveloperNatanz](https://github.com/halillcam): ana geliştirici
+- [fr0stb1rd](https://fr0stb1rd.gitlab.io)
 
 ## Lisans
 

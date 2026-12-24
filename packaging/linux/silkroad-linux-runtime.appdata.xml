@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.halillcam.silkroad_linux_runtime</id>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Silkroad Linux Runtime</name>
+  <summary>Silkroad Online compatibility launcher for Linux</summary>
+  <developer id="io.github.halillcam">
+    <name>DeveloperNatanz</name>
+  </developer>
+  <description>
+    <p>A native launcher and Wine runtime for playing Silkroad Online on Linux.</p>
+    <p>It includes a client and bot router, DXVK setup, a splash screen and support for the MaxiGuard and KGuardEDGE protections.</p>
+  </description>
+  <launchable type="desktop-id">silkroad-linux-runtime.desktop</launchable>
+  <url type="homepage">https://github.com/halillcam/silkroad-linux-runtime</url>
+  <url type="bugtracker">https://github.com/halillcam/silkroad-linux-runtime/issues</url>
+  <screenshots>
+    <screenshot type="default">
+      <image>https://raw.githubusercontent.com/halillcam/silkroad-linux-runtime/main/docs/screenshot.png</image>
+    </screenshot>
+  </screenshots>
+  <content_rating type="oars-1.1"/>
+  <provides>
+    <binary>sro-launcher</binary>
+  </provides>
+  <releases>
+    <release version="1.0.1" date="2026-12-24"/>
+  </releases>
+</component>
