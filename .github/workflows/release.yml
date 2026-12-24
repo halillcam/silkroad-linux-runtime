@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -48,18 +48,23 @@ jobs:
           else
             VERSION="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' Cargo.toml)"
           fi
+          CARGO_VERSION="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' Cargo.toml)"
+          if [[ "$VERSION" != "$CARGO_VERSION" ]]; then
+            echo "::error::tag version ${VERSION} does not match Cargo.toml ${CARGO_VERSION}"
+            exit 1
+          fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "Resolved release version: ${VERSION}"
 
       - name: Verify tests and lints
         run: |
-          cargo test --workspace
-          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
+          cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Build release binaries
         run: |
-          cargo build --release -p sro-launcher -p sro-runtime -p sro-router -p sro-splash
-          cargo build --release -p sro-injector --target i686-pc-windows-gnu
+          cargo build --locked --release -p sro-launcher -p sro-runtime -p sro-router -p sro-splash
+          cargo build --locked --release -p sro-injector --target i686-pc-windows-gnu
 
       - name: Build AppImage
         run: |
@@ -89,6 +94,8 @@ jobs:
           install -m 0644 LICENSE README.md "$STAGE/"
           install -m 0644 crates/sro-launcher/assets/LICENSE-JellyBitz-SilkroadLauncher.txt "$STAGE/"
           install -m 0755 scripts/install.sh "$STAGE/"
+          install -m 0644 packaging/linux/*.desktop "$STAGE/"
+          install -m 0644 crates/sro-launcher/assets/app_icon.png "$STAGE/silkroad-linux-runtime.png"
           tar -C target/tarball -czf "dist/silkroad-linux-runtime-${VER}-x86_64-linux.tar.gz" \
             "silkroad-linux-runtime-${VER}-x86_64-linux"
 
@@ -98,8 +105,89 @@ jobs:
           sha256sum SilkroadLinuxRuntime-x86_64.AppImage *.deb *.tar.gz > SHA256SUMS
           cat SHA256SUMS
 
+      - name: Generate AUR PKGBUILD
+        run: |
+          VER="${{ steps.meta.outputs.version }}"
+          SUM="$(sha256sum "dist/silkroad-linux-runtime-${VER}-x86_64-linux.tar.gz" | cut -d' ' -f1)"
+          sed -e "s/^pkgver=.*/pkgver=${VER}/" \
+              -e "s/^sha256sums=.*/sha256sums=('${SUM}')/" \
+              -e "s|^url=.*|url=\"https://github.com/${GITHUB_REPOSITORY}\"|" \
+              packaging/arch-bin/PKGBUILD > dist/PKGBUILD
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  verify-arch:
+    needs: package-and-release
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
+      - name: Build and install the package with makepkg
+        run: |
+          pacman -Syu --noconfirm namcap desktop-file-utils
+          useradd -m builder
+          echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
+          mkdir /tmp/pkg
+          cp dist/PKGBUILD dist/*-x86_64-linux.tar.gz /tmp/pkg/
+          chown -R builder /tmp/pkg
+          cd /tmp/pkg
+          sudo -u builder makepkg --syncdeps --install --noconfirm
+          sudo -u builder makepkg --printsrcinfo > "$GITHUB_WORKSPACE/dist/.SRCINFO"
+          namcap PKGBUILD ./*.pkg.tar.zst
+
+      - name: Smoke test the installed files
+        run: |
+          for bin in sro-launcher sro-runtime sro-router sro-splash; do
+            "$bin" --version
+          done
+          test -f /usr/share/silkroad-linux-runtime/sro-injector.exe
+          desktop-file-validate /usr/share/applications/silkroad-linux-runtime.desktop \
+            /usr/share/applications/sro-router.desktop
+
+      - name: Check that wine-sro-custom finds its libraries on Arch
+        run: |
+          curl -fsSL -o /tmp/wine.tar.xz \
+            "https://github.com/halillcam/silkroad-linux-runtime/releases/download/wine-sro-custom/wine-sro-custom-x86_64.tar.xz"
+          tar -C /tmp -xJf /tmp/wine.tar.xz
+          root=/tmp/wine-sro-custom
+          "$root/bin/wine" --version
+          missing="$(LD_LIBRARY_PATH="$root/lib/wine/x86_64-unix" ldd "$root"/lib/wine/x86_64-unix/*.so | grep 'not found' || true)"
+          if [[ -n "$missing" ]]; then
+            echo "$missing"
+            exit 1
+          fi
+        shell: bash
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aur
+          path: |
+            dist/PKGBUILD
+            dist/.SRCINFO
+          include-hidden-files: true
+          if-no-files-found: error
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: verify-arch
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: |
@@ -107,4 +195,5 @@ jobs:
             dist/*.deb
             dist/*.tar.gz
             dist/SHA256SUMS
+            dist/PKGBUILD
           generate_release_notes: true

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Silkroad Linux Runtime
+GenericName=Silkroad Online Launcher
+Comment=Native Rust Silkroad Online compatibility launcher for Linux (MaxiGuard & KGuardEDGE)
+Exec=/usr/bin/sro-launcher
+Icon=silkroad-linux-runtime
+Terminal=false
+Categories=Game;
+Keywords=Silkroad;SRO;Silkroad Online;Wine;DXVK;MaxiGuard;KGuard;
+StartupNotify=true
+StartupWMClass=Silkroad Linux Runtime Launcher

@@ -13,7 +13,8 @@ use tracing::{info, warn};
 
 use crate::controller::LauncherController;
 use crate::desktop::{
-    install_desktop_integration, is_ephemeral_appimage_mount, resolve_desktop_exec_path,
+    install_desktop_integration, is_ephemeral_appimage_mount, is_packaged_install,
+    resolve_desktop_exec_path,
     uninstall_desktop_integration,
 };
 use crate::service::RealLauncherBackend;
@@ -77,7 +78,7 @@ fn main() -> Result<()> {
 
     // Auto-install app menu icon & desktop shortcut once if missing.
     if let Ok(exe) = resolve_desktop_exec_path(&env) {
-        if !is_ephemeral_appimage_mount(&exe, &env) {
+        if !is_ephemeral_appimage_mount(&exe, &env) && !is_packaged_install(&exe) {
             let data_home = env
                 .get("XDG_DATA_HOME")
                 .filter(|v| !v.is_empty())

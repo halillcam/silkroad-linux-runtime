@@ -189,9 +189,9 @@ fn detect_silkroad_directory(exe_path: &Path) -> Option<DetectionResult> {
         }
     }
 
+    let has_client_hint = has_companion_pk2 || has_silkroad_launcher || sro_client_name.is_some();
     let is_pk2_match = (has_media_pk2 && has_data_pk2)
-        || (has_media_pk2 && (has_companion_pk2 || has_silkroad_launcher || sro_client_name.is_some()))
-        || (has_data_pk2 && (has_companion_pk2 || has_silkroad_launcher || sro_client_name.is_some()));
+        || ((has_media_pk2 || has_data_pk2) && has_client_hint);
 
     if is_pk2_match {
         return Some(DetectionResult {
