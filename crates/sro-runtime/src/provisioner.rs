@@ -14,7 +14,10 @@ pub const RUNNERS_SUBDIR: &str = "runners";
 pub const DXVK_SUBDIR: &str = "dxvk";
 pub const CACHE_SUBDIR: &str = "cache";
 pub const RELEASE_META_FILE: &str = ".sro-release.meta";
+pub const CUSTOM_WINE_RUNNER_NAME: &str = "wine-sro-custom";
 
+pub const DEFAULT_CUSTOM_WINE_RELEASES_API: &str =
+    "https://api.github.com/repos/halillcam/silkroad-linux-runtime/releases/tags/wine-sro-custom";
 pub const DEFAULT_WINE_RELEASES_API: &str =
     "https://api.github.com/repos/Kron4ek/Wine-Builds/releases/latest";
 pub const DEFAULT_DXVK_RELEASES_API: &str =
@@ -239,7 +242,18 @@ pub fn resolve_wine_runner(
 }
 
 /// Searches `<runners_dir>` for an installed portable Wine build (`<runner>/bin/wine`).
+/// Always prefers `wine-sro-custom` (patched for MaxiGuard disk/ACPI compatibility) when present.
 pub fn discover_managed_wine(runners_dir: &Path) -> Option<ResolvedWine> {
+    let custom_root = runners_dir.join(CUSTOM_WINE_RUNNER_NAME);
+    let custom_bin = custom_root.join("bin/wine");
+    if custom_bin.is_file() && is_executable(&custom_bin) {
+        return Some(ResolvedWine {
+            binary: custom_bin,
+            source: WineSource::Managed,
+            root: Some(custom_root),
+        });
+    }
+
     let direct_bin = runners_dir.join("bin/wine");
     if direct_bin.is_file() && is_executable(&direct_bin) {
         return Some(ResolvedWine {
@@ -313,39 +327,82 @@ pub fn ensure_wine_runner(
     })
 }
 
-/// Downloads and extracts the latest portable Linux WoW64 Wine release into `runners/`.
+/// Downloads and extracts a portable Linux WoW64 Wine release into `runners/`.
+/// Prefers the project's `wine-sro-custom` release (MaxiGuard disk/ACPI support) and falls back
+/// to `Kron4ek/Wine-Builds` if unavailable.
 pub fn provision_wine_runner(
     paths: &ProvisionPaths,
     env: &BTreeMap<String, String>,
     reporter: &mut dyn ProgressReporter,
 ) -> Result<ProvisionResult, RuntimeError> {
-    let api_url = env
+    let explicit_url = env
         .get("SRO_WINE_RELEASES_URL")
         .map(String::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_WINE_RELEASES_API);
+        .filter(|s| !s.is_empty());
 
-    reporter.report(&ProvisionProgress {
-        component: ProvisionComponent::WineRunner,
-        stage: ProvisionStage::FetchingMetadata,
-        percent: Some(0),
-        downloaded_bytes: 0,
-        total_bytes: None,
-        message: "Fetching latest portable Wine WoW64 release metadata".to_string(),
-    });
+    let candidate_urls: Vec<&str> = match explicit_url {
+        Some(url) => vec![url],
+        None => vec![DEFAULT_CUSTOM_WINE_RELEASES_API, DEFAULT_WINE_RELEASES_API],
+    };
 
-    let json = fetch_text(api_url, env)?;
-    let release = parse_github_release_json(&json).ok_or_else(|| {
-        RuntimeError::Provision("failed to parse GitHub release metadata for Wine".to_string())
+    let mut last_err: Option<RuntimeError> = None;
+    let mut selected: Option<(ReleaseMetadata, ReleaseAsset)> = None;
+
+    for api_url in candidate_urls {
+        let label = if api_url == DEFAULT_CUSTOM_WINE_RELEASES_API {
+            "wine-sro-custom (MaxiGuard/KGuard)"
+        } else {
+            "portable Wine WoW64"
+        };
+        reporter.report(&ProvisionProgress {
+            component: ProvisionComponent::WineRunner,
+            stage: ProvisionStage::FetchingMetadata,
+            percent: Some(0),
+            downloaded_bytes: 0,
+            total_bytes: None,
+            message: format!("Fetching {label} release metadata"),
+        });
+
+        let json = match fetch_text(api_url, env) {
+            Ok(j) => j,
+            Err(err) => {
+                last_err = Some(err);
+                continue;
+            }
+        };
+        let Some(release) = parse_github_release_json(&json) else {
+            last_err = Some(RuntimeError::Provision(
+                "failed to parse GitHub release metadata for Wine".to_string(),
+            ));
+            continue;
+        };
+        let Some(asset) = select_wine_wow64_asset(&release).cloned() else {
+            last_err = Some(RuntimeError::Provision(format!(
+                "no compatible Linux amd64 WoW64 archive found in release {}",
+                release.tag_name
+            )));
+            continue;
+        };
+        selected = Some((release, asset));
+        break;
+    }
+
+    let (release, asset) = selected.ok_or_else(|| {
+        last_err.unwrap_or_else(|| {
+            RuntimeError::Provision("failed to resolve any Wine runner release".to_string())
+        })
     })?;
-    let asset = select_wine_wow64_asset(&release).ok_or_else(|| {
-        RuntimeError::Provision(format!(
-            "no compatible Linux amd64 WoW64 archive found in release {}",
-            release.tag_name
-        ))
-    })?;
 
-    let runner_dir_name = sanitize_dir_component(&format!("wine-{}", release.tag_name));
+    let runner_dir_name = if asset
+        .name
+        .to_ascii_lowercase()
+        .contains(CUSTOM_WINE_RUNNER_NAME)
+        || release.tag_name == CUSTOM_WINE_RUNNER_NAME
+    {
+        CUSTOM_WINE_RUNNER_NAME.to_string()
+    } else {
+        sanitize_dir_component(&format!("wine-{}", release.tag_name))
+    };
     let install_dir = paths.runners_dir().join(runner_dir_name);
     let archive_path = paths.cache_dir().join(&asset.name);
 
@@ -534,6 +591,8 @@ pub fn select_wine_wow64_asset(release: &ReleaseMetadata) -> Option<&ReleaseAsse
         .collect();
 
     let patterns: &[&[&str]] = &[
+        &["wine-sro-custom", "x86_64"],
+        &["wine-sro-custom"],
         &["staging-tkg", "amd64", "wow64"],
         &["staging", "amd64", "wow64"],
         &["amd64", "wow64"],
@@ -1382,5 +1441,48 @@ mod tests {
             .any(|e| e.stage == ProvisionStage::Extracting && e.percent == Some(100)));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prefers_wine_sro_custom_asset_and_installed_runner() {
+        let release = ReleaseMetadata {
+            tag_name: "wine-sro-custom".to_string(),
+            assets: vec![
+                ReleaseAsset {
+                    name: "wine-10.0-amd64-wow64.tar.xz".to_string(),
+                    download_url: "https://example.invalid/stock.tar.xz".to_string(),
+                    size: Some(100),
+                },
+                ReleaseAsset {
+                    name: "wine-sro-custom-x86_64.tar.xz".to_string(),
+                    download_url: "https://example.invalid/custom.tar.xz".to_string(),
+                    size: Some(200),
+                },
+            ],
+        };
+        assert_eq!(
+            select_wine_wow64_asset(&release).map(|a| a.name.as_str()),
+            Some("wine-sro-custom-x86_64.tar.xz")
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let root = create_temp_dir("custom_runner_prio");
+            let runners = root.join("runners");
+            let newer_lex = runners.join("z-wine-99.0/bin");
+            let custom = runners.join("wine-sro-custom/bin");
+            fs::create_dir_all(&newer_lex).unwrap();
+            fs::create_dir_all(&custom).unwrap();
+            for p in [newer_lex.join("wine"), custom.join("wine")] {
+                fs::write(&p, b"#!/bin/sh\n").unwrap();
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+
+            let found = discover_managed_wine(&runners).unwrap();
+            assert_eq!(found.binary, custom.join("wine"));
+
+            let _ = fs::remove_dir_all(&root);
+        }
     }
 }

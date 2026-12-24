@@ -16,7 +16,7 @@ Developer: **DeveloperNatanz** (`halillcam/silkroad-linux-runtime`)
 | Guard / Filter | Status | Notes |
 | --- | --- | --- |
 | **KGuardEDGE** | Working | Launches and runs on Linux via Wine + DXVK + `sro-injector` |
-| **MaxiGuard** | Working | Verified (character select + 3D in-game) via automated NVMe/Storage PnP registry, host ACPI tables (`APIC`/`DSDT`/`FACP`/`MCFG`), core Windows `.ttf` fonts + ClearType, and DXVK GPL |
+| **MaxiGuard** | Working | Verified (character select + 3D in-game) via auto-provisioned `wine-sro-custom` (patched `mountmgr` NVMe/disk identity + host ACPI `APIC`/`DSDT`/`FACP`/`MCFG`), 15 core Windows `.ttf` fonts + ClearType, and DXVK GPL |
 
 ## Core Features
 
@@ -104,6 +104,33 @@ chmod +x SilkroadLinuxRuntime-x86_64.AppImage
 - Arch Linux / AUR: `packaging/arch/PKGBUILD`
 - Fedora / RPM: `packaging/rpm/sro-linux-runtime.spec`
 
+## How to Run a Private Server
+
+Extract downloaded server archive (`.rar` / `.zip` / `.7z`) to a normal folder first so `.pk2` files are on disk, then launch via `sro-launcher`:
+
+```text
+[1. Download Private Server (.rar / .zip / .7z)]
+                      |
+                      v
+[2. Extract archive to folder (Media.pk2, Data.pk2, Silkroad.exe)]
+    (or keep Setup.exe if server ships an installer)
+                      |
+                      v
+[3. Open "Silkroad Linux Runtime" (AppImage / Desktop / Menu)]
+                      |
+                      v
+[4. Click "Select .exe" -> pick Silkroad.exe / sro_client.exe / Setup.exe]
+    (PE/DLL analyzer detects MaxiGuard / KGuardEDGE / Installer in < 50 ms)
+                      |
+                      v
+[5. Click "Start"]
+    |-- Auto-downloads `wine-sro-custom` (MaxiGuard disk/ACPI) + DXVK once
+    |-- Prepares isolated server prefix, 15 core fonts, ClearType, dxvk.conf
+    '-- Launches game -> sro-launcher auto-closes (0 MB UI RAM)
+```
+
+- **Custom Wine (`wine-sro-custom`)**: Auto-downloaded from GitHub Release tag `wine-sro-custom` into `~/.local/share/silkroad-linux-runtime/runners/wine-sro-custom` on first MaxiGuard launch (falls back to `Kron4ek/Wine-Builds` or system `wine` if offline). Switch runners anytime under `Option -> Runner`.
+
 ## Build & Verification
 
 Prerequisites on Debian/Ubuntu/Linux Mint:
@@ -148,7 +175,7 @@ Linux (Debian, Ubuntu, Linux Mint, Arch, Manjaro, Fedora, openSUSE) için saf Ru
 
 ### Öne Çıkanlar
 
-- **Guard uyumluluğu**: **KGuardEDGE** ve **MaxiGuard** doğrulandı (dinamik disk PnP, ACPI köprüsü, 15 temel Windows `.ttf` font + ClearType, DXVK GPL).
+- **Guard uyumluluğu**: **KGuardEDGE** ve **MaxiGuard** doğrulandı. MaxiGuard için özel yamalı `wine-sro-custom` (disk/ACPI uyumu) + DXVK ilk açılışta otomatik indirilir (`~/.local/share/silkroad-linux-runtime/runners/wine-sro-custom`).
 - **Yerel Silkroad Launcher (`sro-launcher`)**: Saf Rust X11 arayüz (~13.9 MB RAM), `Option`, `Select .exe`, sunucu seçimi, mor yükleme çubuğu; oyun başlayınca otomatik kapanır.
 - **Kapsam izolasyonu**: Yalnız Silkroad (`.pk2`) istemcilerini ve botları (`mBot`, `phBot`, `sBot`) yakalar; diğer `.exe` dosyalarını sistem `wine` ikilisine bırakır.
 - **Evrensel GPU ve DXVK**: NVIDIA/AMD/Intel otomatik algılar, hibrit sistemde dGPU seçer, `dxvk.conf` otomatik üretir.
@@ -176,3 +203,25 @@ chmod +x SilkroadLinuxRuntime-x86_64.AppImage
 - Debian/Ubuntu/Mint: `sudo apt install ./silkroad-linux-runtime_1.0.0_amd64.deb`
 - Arch Linux / AUR: `packaging/arch/PKGBUILD`
 - Fedora / RPM: `packaging/rpm/sro-linux-runtime.spec`
+
+### Private Server Nasıl Açılır?
+
+```text
+[1. Private server indir (.rar / .zip / .7z)]
+                     |
+                     v
+[2. Arşivi klasöre çıkart (Media.pk2, Data.pk2, Silkroad.exe görünsün)]
+    (Setup.exe ise doğrudan seçebilirsin)
+                     |
+                     v
+[3. Masaüstünden / Menüden "Silkroad Linux Runtime" aç]
+                     |
+                     v
+[4. "Select .exe" -> Silkroad.exe / sro_client.exe / Setup.exe seç]
+                     |
+                     v
+[5. "Start" bas]
+    |-- İlk açılışta `wine-sro-custom` (MaxiGuard) + DXVK otomatik iner
+    |-- Sunucu prefix, fontlar, ACPI ve dxvk.conf hazırlanır
+    '-- Oyun açılır, launcher otomatik kapanır (0 MB RAM)
+```

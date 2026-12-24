@@ -1298,7 +1298,19 @@ pub fn run_launch_with_callback(
 
         let provision_paths = ProvisionPaths::from_data_root(plan.layout.data_root.clone());
 
-        if install_runner || plan.wine.is_none() {
+        let needs_custom_wine = plan
+            .analysis
+            .as_ref()
+            .is_some_and(|a| a.profile.needs_anti_vm)
+            && options.runner_override.is_none()
+            && !host_env.contains_key("SRO_RUNNER")
+            && !provision_paths
+                .runners_dir()
+                .join(crate::provisioner::CUSTOM_WINE_RUNNER_NAME)
+                .join("bin/wine")
+                .is_file();
+
+        if install_runner || plan.wine.is_none() || needs_custom_wine {
             on_progress(25, "Checking portable Wine runner...");
             splash.progress(
                 "wine",
@@ -1310,25 +1322,36 @@ pub fn run_launch_with_callback(
             let resolved = match ensure_wine_runner(
                 &provision_paths,
                 host_env,
-                install_runner,
+                install_runner || needs_custom_wine,
                 &mut reporter,
             ) {
-                Ok(r) => r,
+                Ok(r) => Some(r),
+                Err(err) if !install_runner && plan.wine.is_some() => {
+                    warn!(
+                        error = %err,
+                        "automatic wine-sro-custom download failed; continuing with existing Wine"
+                    );
+                    None
+                }
                 Err(err) => {
                     splash.fail(err.to_string());
                     return Err(err.into());
                 }
             };
-            if plan.attached_session.is_none() {
-                plan.wineserver = resolve_wineserver_binary(Some(&resolved.binary), host_env);
-                if let Some(ws) = &plan.wineserver {
-                    if !host_env.contains_key("WINESERVER") {
-                        plan.env
-                            .insert("WINESERVER".to_string(), ws.to_string_lossy().into_owned());
+            if let Some(resolved) = resolved {
+                if plan.attached_session.is_none() {
+                    plan.wineserver = resolve_wineserver_binary(Some(&resolved.binary), host_env);
+                    if let Some(ws) = &plan.wineserver {
+                        if !host_env.contains_key("WINESERVER") {
+                            plan.env.insert(
+                                "WINESERVER".to_string(),
+                                ws.to_string_lossy().into_owned(),
+                            );
+                        }
                     }
                 }
+                plan.wine = Some(resolved);
             }
-            plan.wine = Some(resolved);
         }
 
         if install_dxvk || plan.dxvk_bundle.is_none() {
