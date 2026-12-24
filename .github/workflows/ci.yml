@@ -50,7 +50,7 @@ jobs:
 
       - name: Validate scripts and binaries
         run: |
-          bash -n scripts/install.sh packaging/appimage/build-appimage.sh packaging/deb/build-deb.sh packaging/arch/PKGBUILD packaging/arch-bin/PKGBUILD
+          bash -n scripts/install.sh packaging/appimage/build-appimage.sh packaging/deb/build-deb.sh packaging/arch-bin/PKGBUILD
           desktop-file-validate packaging/linux/*.desktop
           sh -n packaging/appimage/AppRun
           ./target/release/sro-launcher --version

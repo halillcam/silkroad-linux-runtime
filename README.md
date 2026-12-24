@@ -101,7 +101,7 @@ chmod +x SilkroadLinuxRuntime-x86_64.AppImage
 ### Distro Packages
 
 - Debian/Ubuntu/Mint: `./packaging/deb/build-deb.sh` (`packaging/deb/control`)
-- Arch Linux / AUR: `packaging/arch-bin/PKGBUILD` (prebuilt, `silkroad-linux-runtime-bin`) or `packaging/arch/PKGBUILD` (from source). The release workflow attaches a `PKGBUILD` with the real checksum to each release.
+- Arch Linux / AUR: `packaging/arch-bin/PKGBUILD` (prebuilt `silkroad-linux-runtime-bin`). The release workflow attaches a `PKGBUILD` with the real checksum to each release.
 - Fedora / RPM: `packaging/rpm/sro-linux-runtime.spec`
 
 ## How to Run a Private Server
@@ -201,7 +201,7 @@ chmod +x SilkroadLinuxRuntime-x86_64.AppImage
 
 **Dağıtım paketleri**:
 - Debian/Ubuntu/Mint: `sudo apt install ./silkroad-linux-runtime_1.0.0_amd64.deb`
-- Arch Linux / AUR: `packaging/arch/PKGBUILD`
+- Arch Linux / AUR: `packaging/arch-bin/PKGBUILD`
 - Fedora / RPM: `packaging/rpm/sro-linux-runtime.spec`
 
 ### Private Server Nasıl Açılır?
