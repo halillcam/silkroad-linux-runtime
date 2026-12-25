@@ -195,10 +195,10 @@ cargo build --release -p sro-injector --target i686-pc-windows-gnu
 
 Pull request’lere açığız; testlerin ve clippy’nin geçtiğinden emin olun. `Cargo.toml` ile eşleşen bir `v*` etiketi gönderildiğinde [release workflow](.github/workflows/release.yml) çalışır ve yayından önce paketi Arch Linux’ta doğrular.
 
-## Geliştiriciler
+## Geliştiriciler ve Katkıda Bulunanlar
 
 - [DeveloperNatanz](https://github.com/halillcam): ana geliştirici
-- [fr0stb1rd](https://fr0stb1rd.gitlab.io): Arch Linux paketi ve çeşitli geliştirmeler
+- [fr0stb1rd](https://fr0stb1rd.gitlab.io) ([@leylabuyuk](https://github.com/leylabuyuk)): Arch Linux paketi, AppStream/CI iyileştirmeleri ve dokümantasyon
 
 ## Lisans
 

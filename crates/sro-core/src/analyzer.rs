@@ -761,6 +761,8 @@ fn read_data_dir(
     (rva != 0 && size != 0).then_some((rva, size))
 }
 
+const DOTNET_WPF_SCAN_WINDOW: u64 = 4 * 1024 * 1024;
+
 const DOTNET_WPF_SIGNATURES: &[&[u8]] = &[
     b".NETFramework,Version=v4.",
     b"PresentationFramework",
@@ -789,7 +791,7 @@ fn detect_dotnet_wpf_signature(path: &Path, imported_dlls: &[String]) -> bool {
         return false;
     }
 
-    let head_len = len.min(512 * 1024) as usize;
+    let head_len = len.min(DOTNET_WPF_SCAN_WINDOW) as usize;
     if let Some(head) = read_bytes(&mut file, len, 0, head_len) {
         if DOTNET_WPF_SIGNATURES
             .iter()
@@ -799,8 +801,8 @@ fn detect_dotnet_wpf_signature(path: &Path, imported_dlls: &[String]) -> bool {
         }
     }
 
-    if len > 512 * 1024 {
-        let tail_len = (len - 512 * 1024).min(512 * 1024) as usize;
+    if len > DOTNET_WPF_SCAN_WINDOW {
+        let tail_len = (len - DOTNET_WPF_SCAN_WINDOW).min(DOTNET_WPF_SCAN_WINDOW) as usize;
         let tail_off = len - tail_len as u64;
         if let Some(tail) = read_bytes(&mut file, len, tail_off, tail_len) {
             if DOTNET_WPF_SIGNATURES
