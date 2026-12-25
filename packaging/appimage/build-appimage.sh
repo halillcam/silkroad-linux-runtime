@@ -5,7 +5,7 @@ umask 022
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-OUTPUT="$REPO_ROOT/dist/SilkroadLinuxRuntime-x86_64.AppImage"
+OUTPUT=""
 APPDIR="$REPO_ROOT/target/appimage/AppDir"
 SKIP_BUILD=0
 NO_DOWNLOAD=0
@@ -22,6 +22,10 @@ INJECTOR_REL="target/i686-pc-windows-gnu/release/sro-injector.exe"
 ICON_SRC="$REPO_ROOT/crates/sro-launcher/assets/app_icon.png"
 DESKTOP_SRC="$SCRIPT_DIR/silkroad-linux-runtime.desktop"
 APPRUN_SRC="$SCRIPT_DIR/AppRun"
+METAINFO_SRC="$REPO_ROOT/packaging/linux/silkroad-linux-runtime.appdata.xml"
+# AppStream requires the metadata file name to match the component ID, and
+# appimagetool looks for the metadata named after the desktop file.
+APP_ID="io.github.halillcam.silkroad_linux_runtime"
 
 usage() {
     cat <<'EOF'
@@ -29,7 +33,7 @@ Usage: packaging/appimage/build-appimage.sh [options]
 
 Options:
   --skip-build       Use existing release binaries in target/
-  --output <path>    Output AppImage path (default: dist/SilkroadLinuxRuntime-x86_64.AppImage)
+  --output <path>    Output AppImage path (default: dist/silkroad-linux-runtime-<version>-x86_64.appimage)
   --appdir <path>    Staging AppDir path (default: target/appimage/AppDir)
   --no-download      Fail instead of downloading appimagetool
   --no-strip         Skip stripping ELF binaries before packaging
@@ -150,6 +154,7 @@ find_appimagetool() {
 }
 
 VERSION="$(read_version)"
+OUTPUT="${OUTPUT:-$REPO_ROOT/dist/silkroad-linux-runtime-${VERSION}-x86_64.appimage}"
 echo "Building Silkroad Linux Runtime AppImage v${VERSION} (x86_64)..."
 
 if [ "$SKIP_BUILD" -eq 0 ]; then
@@ -190,8 +195,11 @@ done
 
 install -m 0644 "$INJECTOR_SRC" "$APPDIR/usr/bin/sro-injector.exe"
 install -m 0755 "$APPRUN_SRC" "$APPDIR/AppRun"
-install -m 0644 "$DESKTOP_SRC" "$APPDIR/silkroad-linux-runtime.desktop"
-install -m 0644 "$DESKTOP_SRC" "$APPDIR/usr/share/applications/silkroad-linux-runtime.desktop"
+install -m 0644 "$DESKTOP_SRC" "$APPDIR/$APP_ID.desktop"
+install -m 0644 "$DESKTOP_SRC" "$APPDIR/usr/share/applications/$APP_ID.desktop"
+install -Dm644 "$METAINFO_SRC" "$APPDIR/usr/share/metainfo/$APP_ID.appdata.xml"
+sed -i "s|>silkroad-linux-runtime.desktop</launchable>|>$APP_ID.desktop</launchable>|" \
+    "$APPDIR/usr/share/metainfo/$APP_ID.appdata.xml"
 install -m 0644 "$ICON_SRC" "$APPDIR/silkroad-linux-runtime.png"
 install -m 0644 "$ICON_SRC" "$APPDIR/usr/share/icons/hicolor/256x256/apps/silkroad-linux-runtime.png"
 ln -sf silkroad-linux-runtime.png "$APPDIR/.DirIcon"
@@ -201,7 +209,12 @@ install -m 0644 \
     "$APPDIR/usr/share/licenses/silkroad-linux-runtime/LICENSE-JellyBitz-SilkroadLauncher.txt"
 
 if command -v desktop-file-validate >/dev/null 2>&1; then
-    desktop-file-validate "$APPDIR/silkroad-linux-runtime.desktop"
+    desktop-file-validate "$APPDIR/$APP_ID.desktop"
+fi
+
+# Same check appimagetool runs, so --check-only catches it in CI.
+if command -v appstreamcli >/dev/null 2>&1; then
+    appstreamcli validate-tree "$APPDIR"
 fi
 
 for bin in "${LINUX_BINS[@]}"; do

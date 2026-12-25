@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -16,12 +16,12 @@ jobs:
   package-and-release:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install build and packaging tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y mingw-w64 desktop-file-utils dpkg file squashfs-tools curl
+          sudo apt-get install -y mingw-w64 desktop-file-utils dpkg file squashfs-tools curl appstream
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -30,7 +30,7 @@ jobs:
           targets: i686-pc-windows-gnu
 
       - name: Cache Cargo artifacts
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/bin/
@@ -48,25 +48,30 @@ jobs:
           else
             VERSION="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' Cargo.toml)"
           fi
+          CARGO_VERSION="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' Cargo.toml)"
+          if [[ "$VERSION" != "$CARGO_VERSION" ]]; then
+            echo "::error::tag version ${VERSION} does not match Cargo.toml ${CARGO_VERSION}"
+            exit 1
+          fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "Resolved release version: ${VERSION}"
 
       - name: Verify tests and lints
         run: |
-          cargo test --workspace
-          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
+          cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Build release binaries
         run: |
-          cargo build --release -p sro-launcher -p sro-runtime -p sro-router -p sro-splash
-          cargo build --release -p sro-injector --target i686-pc-windows-gnu
+          cargo build --locked --release -p sro-launcher -p sro-runtime -p sro-router -p sro-splash
+          cargo build --locked --release -p sro-injector --target i686-pc-windows-gnu
 
       - name: Build AppImage
         run: |
           ./packaging/appimage/build-appimage.sh \
             --skip-build \
-            --output dist/SilkroadLinuxRuntime-x86_64.AppImage
-          APPIMAGE_EXTRACT_AND_RUN=1 ./dist/SilkroadLinuxRuntime-x86_64.AppImage --version
+            --output "dist/silkroad-linux-runtime-${{ steps.meta.outputs.version }}-x86_64.appimage"
+          APPIMAGE_EXTRACT_AND_RUN=1 "./dist/silkroad-linux-runtime-${{ steps.meta.outputs.version }}-x86_64.appimage" --version
 
       - name: Build Debian package
         run: |
@@ -85,26 +90,89 @@ jobs:
           install -m 0755 target/release/sro-runtime "$STAGE/"
           install -m 0755 target/release/sro-router "$STAGE/"
           install -m 0755 target/release/sro-splash "$STAGE/"
+          strip --strip-unneeded "$STAGE"/sro-{launcher,runtime,router,splash}
           install -m 0644 target/i686-pc-windows-gnu/release/sro-injector.exe "$STAGE/"
-          install -m 0644 LICENSE README.md "$STAGE/"
+          install -m 0644 LICENSE README.md README.tr.md "$STAGE/"
           install -m 0644 crates/sro-launcher/assets/LICENSE-JellyBitz-SilkroadLauncher.txt "$STAGE/"
           install -m 0755 scripts/install.sh "$STAGE/"
+          install -m 0644 packaging/linux/*.desktop "$STAGE/"
+          install -m 0644 crates/sro-launcher/assets/app_icon.png "$STAGE/silkroad-linux-runtime.png"
+          install -m 0644 packaging/linux/silkroad-linux-runtime.appdata.xml "$STAGE/"
           tar -C target/tarball -czf "dist/silkroad-linux-runtime-${VER}-x86_64-linux.tar.gz" \
             "silkroad-linux-runtime-${VER}-x86_64-linux"
 
       - name: Generate SHA256SUMS
         run: |
           cd dist
-          sha256sum SilkroadLinuxRuntime-x86_64.AppImage *.deb *.tar.gz > SHA256SUMS
-          cat SHA256SUMS
+          sha256sum *.appimage *.deb *.tar.gz > sha256sums.txt
+          cat sha256sums.txt
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 3
+
+  verify-arch:
+    needs: package-and-release
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+
+      - name: Install runtime libraries
+        run: |
+          pacman -Syu --noconfirm --needed \
+            curl tar xz vulkan-icd-loader libx11 libxext libxcomposite libxcursor \
+            libxfixes libxi libxinerama libxrandr libxrender libgl fontconfig \
+            freetype2 alsa-lib libpulse systemd-libs
+
+      - name: Smoke test the release tarball
+        run: |
+          tar -C /tmp -xzf dist/*-x86_64-linux.tar.gz
+          cd /tmp/silkroad-linux-runtime-*-x86_64-linux
+          for bin in sro-launcher sro-runtime sro-router sro-splash; do
+            "./$bin" --version
+          done
+          test -f sro-injector.exe
+        shell: bash
+
+      - name: Check that wine-sro-custom finds its libraries on Arch
+        run: |
+          curl -fsSL -o /tmp/wine.tar.xz \
+            "https://github.com/halillcam/silkroad-linux-runtime/releases/download/wine-sro-custom/wine-sro-custom-x86_64.tar.xz"
+          tar -C /tmp -xJf /tmp/wine.tar.xz
+          root=/tmp/wine-sro-custom
+          "$root/bin/wine" --version
+          missing="$(LD_LIBRARY_PATH="$root/lib/wine/x86_64-unix" ldd "$root"/lib/wine/x86_64-unix/*.so | grep 'not found' || true)"
+          if [[ -n "$missing" ]]; then
+            echo "$missing"
+            exit 1
+          fi
+        shell: bash
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: verify-arch
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: |
-            dist/SilkroadLinuxRuntime-x86_64.AppImage
+            dist/*.appimage
             dist/*.deb
             dist/*.tar.gz
-            dist/SHA256SUMS
+            dist/sha256sums.txt
           generate_release_notes: true

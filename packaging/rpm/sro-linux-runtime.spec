@@ -1,5 +1,5 @@
 Name:           silkroad-linux-runtime
-Version:        1.0.0
+Version:        1.0.2
 Release:        1%{?dist}
 Summary:        Plug-and-play Silkroad Online compatibility layer and native launcher for Linux
 
@@ -47,6 +47,9 @@ install -Dm0644 target/i686-pc-windows-gnu/release/sro-injector.exe \
 
 install -Dm0644 crates/sro-launcher/assets/app_icon.png \
     %{buildroot}%{_datadir}/icons/hicolor/256x256/apps/%{name}.png
+
+install -Dm0644 packaging/linux/silkroad-linux-runtime.appdata.xml \
+    %{buildroot}%{_datadir}/metainfo/%{name}.appdata.xml
 
 mkdir -p %{buildroot}%{_datadir}/applications
 cat > %{buildroot}%{_datadir}/applications/%{name}.desktop <<'EOF'
@@ -108,6 +111,7 @@ fi
 %{_datadir}/icons/hicolor/256x256/apps/%{name}.png
 %{_datadir}/applications/%{name}.desktop
 %{_datadir}/applications/sro-router.desktop
+%{_datadir}/metainfo/%{name}.appdata.xml
 
 %changelog
 * Thu Dec 24 2026 DeveloperNatanz <https://github.com/halillcam/silkroad-linux-runtime> - 1.0.0-1

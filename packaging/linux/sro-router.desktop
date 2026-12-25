@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Silkroad Linux Runtime Router
+Comment=Routes Silkroad Online clients and bots to sro-runtime; forwards other .exe files to Wine
+Exec=/usr/bin/sro-router %f
+Terminal=false
+NoDisplay=true
+StartupNotify=false
+Categories=Game;Utility;
+MimeType=application/x-ms-dos-executable;application/vnd.microsoft.portable-executable;application/x-dosexec;application/x-msdownload;

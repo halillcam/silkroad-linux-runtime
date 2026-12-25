@@ -1,0 +1,43 @@
+# Maintainer: DeveloperNatanz <https://github.com/halillcam/silkroad-linux-runtime>
+pkgname=silkroad-linux-runtime-bin
+_pkgname=silkroad-linux-runtime
+pkgver=1.0.1
+pkgrel=1
+pkgdesc="Silkroad Online compatibility layer and native launcher for Linux (prebuilt)"
+arch=('x86_64')
+url="https://github.com/halillcam/silkroad-linux-runtime"
+license=('MIT')
+depends=(
+    'glibc' 'gcc-libs' 'wine'
+    'vulkan-icd-loader' 'vulkan-driver'
+    # libraries used by the downloaded wine-sro-custom runner
+    'libx11' 'libxext' 'libxcomposite' 'libxcursor' 'libxfixes' 'libxi'
+    'libxinerama' 'libxrandr' 'libxrender' 'libgl' 'fontconfig' 'freetype2'
+    'alsa-lib' 'libpulse' 'systemd-libs'
+    # tools called at runtime
+    'curl' 'tar' 'xz' 'util-linux' 'xorg-setxkbmap' 'xorg-xrandr'
+    'ttf-liberation'
+)
+optdepends=(
+    'zenity: file picker for sro-launcher'
+    'kdialog: KDE file picker for sro-launcher'
+    'xorg-xwayland: required on Wayland sessions'
+    'vulkan-tools: vulkaninfo GPU diagnostics'
+    'winetricks: optional extra runtime DLLs'
+    'xdg-utils: .exe file association'
+)
+provides=("${_pkgname}=${pkgver}")
+conflicts=("${_pkgname}")
+options=('!strip' '!debug')
+source=("${url}/releases/download/v${pkgver}/${_pkgname}-${pkgver}-x86_64-linux.tar.gz")
+sha256sums=('SKIP') # the release workflow replaces this with the real checksum
+
+package() {
+    cd "${srcdir}/${_pkgname}-${pkgver}-x86_64-linux"
+
+    install -Dm755 -t "${pkgdir}/usr/bin" sro-launcher sro-runtime sro-router sro-splash
+    install -Dm644 -t "${pkgdir}/usr/share/${_pkgname}" sro-injector.exe
+    install -Dm644 -t "${pkgdir}/usr/share/applications" "${_pkgname}.desktop" sro-router.desktop
+    install -Dm644 "${_pkgname}.png" "${pkgdir}/usr/share/icons/hicolor/256x256/apps/${_pkgname}.png"
+    install -Dm644 -t "${pkgdir}/usr/share/licenses/${pkgname}" LICENSE LICENSE-JellyBitz-SilkroadLauncher.txt
+}

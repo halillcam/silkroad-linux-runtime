@@ -111,6 +111,8 @@ Categories=Game;Utility;
 MimeType=application/x-ms-dos-executable;application/vnd.microsoft.portable-executable;application/x-dosexec;application/x-msdownload;
 EOF
 
+install -Dm644 "$REPO_ROOT/packaging/linux/silkroad-linux-runtime.appdata.xml" "$PKG_ROOT/usr/share/metainfo/silkroad-linux-runtime.appdata.xml"
+
 install -m 0644 "$REPO_ROOT/LICENSE" "$PKG_ROOT/usr/share/doc/silkroad-linux-runtime/LICENSE"
 cat > "$PKG_ROOT/usr/share/doc/silkroad-linux-runtime/copyright" <<'EOF'
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/

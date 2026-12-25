@@ -1,227 +1,207 @@
-# sro-linux-runtime
+<div align="center">
 
-[English](#sro-linux-runtime) | [Türkçe](#türkçe)
+# Silkroad Linux Runtime
 
-Rust-based plug-and-play Silkroad Online compatibility layer and native launcher for Linux (Debian, Ubuntu, Linux Mint, Arch, Fedora, openSUSE).
+**Play Silkroad Online on Linux, without setting up Wine by hand.**
 
-Developer: **DeveloperNatanz** (`halillcam/silkroad-linux-runtime`)
+[![Release](https://img.shields.io/github/v/release/halillcam/silkroad-linux-runtime)](https://github.com/halillcam/silkroad-linux-runtime/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/halillcam/silkroad-linux-runtime/ci.yml?branch=main&label=CI)](https://github.com/halillcam/silkroad-linux-runtime/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+![Platform](https://img.shields.io/badge/platform-Linux%20x86__64-informational)
 
-## Status: `v1.0.0`
+**English** · [Türkçe](README.tr.md)
 
-- Stable universal Linux release (`v1.0.0`).
-- Phases 1–7 implemented and verified (native launcher, PE/DLL analyzer, MaxiGuard/KGuard pipeline, AppImage, `.deb`, `PKGBUILD`, `.rpm`, `install.sh`, CI/CD).
+<img src="docs/screenshot.png" alt="The native Silkroad launcher running on Linux" width="758">
 
-## Guard Compatibility
+</div>
 
-| Guard / Filter | Status | Notes |
-| --- | --- | --- |
-| **KGuardEDGE** | Working | Launches and runs on Linux via Wine + DXVK + `sro-injector` |
-| **MaxiGuard** | Working | Verified (character select + 3D in-game) via auto-provisioned `wine-sro-custom` (patched `mountmgr` NVMe/disk identity + host ACPI `APIC`/`DSDT`/`FACP`/`MCFG`), 15 core Windows `.ttf` fonts + ClearType, and DXVK GPL |
+A native launcher and compatibility layer written in Rust. Pick your server’s `.exe` and press **Start**: Wine, DXVK, the prefix, fonts and guard requirements are handled for you.
 
-## Core Features
+## Features
 
-- **Iconic Native Silkroad Launcher (`sro-launcher`)**: Pure Rust X11 borderless launcher (~13.9 MB RAM) using MIT-licensed `JellyBitz/SilkroadLauncher` `758x473` skin assets. Strict UI/Logic separation (`ui/` vs `controller.rs` + `service.rs` + `state.rs`). Includes `Option`, `Select .exe`, server display, `Exit`, `Start`, dual-track purple patch loading bar, and `--install-desktop` / `--uninstall-desktop`.
-- **2-Layer PE/DLL, Guard & Installer Analyzer (`sro-core`)**:
-  - Layer 1 (< 50 ms): Static PE Import/Export/section/string scan for `MaxiGuard`, `KGuardEDGE`, rebranded guard DLLs (`GoldenLib.dll` etc.), Anti-VM APIs, GDI/font APIs, high-entropy packers (VMProtect/Themida/UPX), and standalone `.exe` installers (NSIS/InnoSetup/SFX).
-  - Layer 2: Safe full compatibility profile fallback for packed guards + Wine `loaddll` missing DLL parser.
-- **Automated MaxiGuard/KGuard Prefix Pipeline (`sro-runtime`)**: Dynamic host hardware identity (`/sys/class/dmi/id/*`, `/proc/cpuinfo`, `lsblk`, GPU vendor), ACPI table bridge, 15 core Windows `.ttf` slots + ClearType + CP1254, shared base prefix (`~/.local/share/silkroad-linux-runtime/base-prefix`) with per-server isolation.
-- **Scope Isolation**: Intercepts only Silkroad clients (`.pk2` folder signature) and bots (`mBot`, `phBot`, `sBot`). Passes unrelated `.exe` files untouched to system `wine`.
-- **Universal GPU & DXVK**: Auto-detects NVIDIA (`0x10de`), AMD (`0x1002`), Intel (`0x8086`), prioritizes dGPU (`DRI_PRIME=1`, `DXVK_FILTER_DEVICE_NAME`), enforces DXVK (`WINEDLLOVERRIDES="d3d9=n,b"`) and generates `dxvk.conf` (`dxvk.enableGraphicsPipelineLibrary = True`, `dxvk.numCompilerThreads = nproc/2`).
-- **32-Bit Guard Injector & Shared Session Bot Bridge**: Cross-compiled `i686` Windows `sro-injector.exe` handles mutexes + `CREATE_SUSPENDED` DLL injection. Shares active `WINEPREFIX` and `wineserver` session so bots connect over `127.0.0.1` and shared memory.
+- 🎮 **Native launcher** with the classic Silkroad look. No Electron, no WebKit.
+- 🛡️ **Guard support** for KGuardEDGE and MaxiGuard.
+- 🔍 **Automatic detection** of guards, packers and installers.
+- ⚙️ **Zero-config setup** of a separate Wine prefix for each server.
+- 🖥️ **GPU aware**: NVIDIA, AMD and Intel, preferring the dedicated card on hybrid laptops.
+- 🤖 **Bot friendly**: mBot, phBot and sBot share the game’s Wine session.
 
-## Architecture
+## Installation
 
-```text
-User opens [sro-launcher] (758x473 native X11) OR double-clicks .exe ([sro-router])
-        |
-        v
-  [sro-core] (detector.rs + pe.rs + analyzer.rs + config.rs)
-        |
-        +--- TargetKind::OtherWindowsApp ---> System `wine` (passthrough)
-        |
-        +--- TargetKind::SilkroadClient / SilkroadBot / Standalone Installer
-                    |
-                    v
-              [sro-runtime]
-               |-- gpu.rs          (DRM/Vulkan GPU detect, dGPU select)
-               |-- provisioner.rs  (Wine/DXVK availability & auto-setup)
-               |-- maxiguard.rs    (Dynamic lsblk PnP, ACPI bridge, 15 core fonts)
-               |-- prefix.rs       (Shared base prefix, dynamic host DMI, CP1254)
-               |-- dxvk.rs         (dxvk.conf generation & DLL overrides)
-               |-- installer.rs    (Standalone .exe installer runner & profile registration)
-               |-- keyboard.rs     (Keyboard layout handling)
-               |-- session.rs      (Shared wineserver lock, bot bridge, clientless rules)
-               |-- splash.rs  ---> [sro-splash] (Pure Rust X11 UI via stdin JSON IPC)
-               |-- injector.rs --> [sro-injector.exe] (32-bit Win32 Mutex & DLL loader)
-```
-
-### Workspace Crates
-
-- `crates/sro-core` — Shared errors (`thiserror`), logging (`tracing`), `.pk2`/bot detector, zero-dependency PE parser, 2-layer guard/packer/installer analyzer, profile config, splash IPC JSON protocol.
-- `crates/sro-launcher` — Native Rust X11 Silkroad launcher (~13.9 MB RAM), strict UI/Logic separation, desktop shortcut/icon installer.
-- `crates/sro-router` — `.exe` filter, system `wine` passthrough, XDG desktop/MIME installer.
-- `crates/sro-runtime` — Hardware/GPU detector, MaxiGuard/DXVK/prefix automation, installer handler, runtime provisioner, session/bot bridge, process launcher.
-- `crates/sro-splash` — Ultra-lightweight native Linux splash screen.
-- `crates/sro-injector` — 32-bit Windows (`i686-pc-windows-gnu`) binary using raw Win32 `kernel32.dll` FFI (`CreateMutexA`, `CreateProcessA`, `VirtualAllocEx`, `WriteProcessMemory`, `CreateRemoteThread`, `LoadLibraryA`, `ResumeThread`).
-
-## Technologies Used
-
-- **Language & Toolchain**: Rust (Edition 2021, Cargo Workspace `resolver = "2"`), `rustup`, `clippy`.
-- **Cross-Compilation**: `i686-pc-windows-gnu` target with `mingw-w64` (`i686-w64-mingw32-gcc`).
-- **Rust Dependencies (Minimal)**: `anyhow`, `thiserror`, `tracing`, `tracing-subscriber`, `png` (no Electron, no WebKit, no heavy GUI frameworks).
-- **Graphics & Compatibility**: Wine / Wine32 (WoW64), DXVK (DirectX 9 -> Vulkan), Vulkan (`vulkaninfo`, `/sys/class/drm`), Fsync/Esync.
-- **Linux Desktop & UI**: Pure Rust X11 protocol backend, XDG Desktop Entry & `xdg-mime` standards.
-- **Windows Interop**: Direct Win32 FFI (`kernel32.dll`) for 32-bit mutex creation and suspended-process DLL injection.
-
-## Install
-
-### AppImage (all distros)
-
-Download `SilkroadLinuxRuntime-x86_64.AppImage` from [GitHub Releases](https://github.com/halillcam/silkroad-linux-runtime/releases):
+### Arch Linux
 
 ```bash
-chmod +x SilkroadLinuxRuntime-x86_64.AppImage
-./SilkroadLinuxRuntime-x86_64.AppImage
+yay -S silkroad-linux-runtime-bin
 ```
 
-- Pass `.exe` path to route through `sro-router` (`./SilkroadLinuxRuntime-x86_64.AppImage /path/to/Silkroad.exe`).
-- Build locally: `./packaging/appimage/build-appimage.sh`.
+Prebuilt binaries, nothing to compile and no `multilib` needed. Use any AUR helper.
 
-### Universal Installer (`apt`, `pacman`, `dnf`, `zypper`)
+<details>
+<summary><b>Other distributions</b></summary>
+<br>
+
+**AppImage**: download it from [Releases](https://github.com/halillcam/silkroad-linux-runtime/releases/latest). Wine and Vulkan drivers must be installed.
 
 ```bash
-./scripts/install.sh --check
-./scripts/install.sh --install-deps
-./scripts/install.sh --uninstall
+chmod +x silkroad-linux-runtime-*-x86_64.appimage
+./silkroad-linux-runtime-*-x86_64.appimage
 ```
 
-- Auto-detects Debian/Ubuntu/Mint (`apt`), Arch/Manjaro/EndeavourOS (`pacman`), Fedora/RHEL (`dnf`), openSUSE (`zypper`).
-- Installs `sro-launcher`, `sro-runtime`, `sro-router`, `sro-splash`, `sro-injector.exe` to `~/.local/bin` (or `/usr/local/bin` with `--system`).
+**Debian, Ubuntu, Linux Mint**: download the `.deb` from [Releases](https://github.com/halillcam/silkroad-linux-runtime/releases/latest).
 
-### Distro Packages
-
-- Debian/Ubuntu/Mint: `./packaging/deb/build-deb.sh` (`packaging/deb/control`)
-- Arch Linux / AUR: `packaging/arch/PKGBUILD`
-- Fedora / RPM: `packaging/rpm/sro-linux-runtime.spec`
-
-## How to Run a Private Server
-
-Extract downloaded server archive (`.rar` / `.zip` / `.7z`) to a normal folder first so `.pk2` files are on disk, then launch via `sro-launcher`:
-
-```text
-[1. Download Private Server (.rar / .zip / .7z)]
-                      |
-                      v
-[2. Extract archive to folder (Media.pk2, Data.pk2, Silkroad.exe)]
-    (or keep Setup.exe if server ships an installer)
-                      |
-                      v
-[3. Open "Silkroad Linux Runtime" (AppImage / Desktop / Menu)]
-                      |
-                      v
-[4. Click "Select .exe" -> pick Silkroad.exe / sro_client.exe / Setup.exe]
-    (PE/DLL analyzer detects MaxiGuard / KGuardEDGE / Installer in < 50 ms)
-                      |
-                      v
-[5. Click "Start"]
-    |-- Auto-downloads `wine-sro-custom` (MaxiGuard disk/ACPI) + DXVK once
-    |-- Prepares isolated server prefix, 15 core fonts, ClearType, dxvk.conf
-    '-- Launches game -> sro-launcher auto-closes (0 MB UI RAM)
-```
-
-- **Custom Wine (`wine-sro-custom`)**: Auto-downloaded from GitHub Release tag `wine-sro-custom` into `~/.local/share/silkroad-linux-runtime/runners/wine-sro-custom` on first MaxiGuard launch (falls back to `Kron4ek/Wine-Builds` or system `wine` if offline). Switch runners anytime under `Option -> Runner`.
-
-## Build & Verification
-
-Prerequisites on Debian/Ubuntu/Linux Mint:
 ```bash
-sudo apt update && sudo apt install -y mingw-w64 wine wine32 vulkan-tools
+sudo apt install ./silkroad-linux-runtime_*_amd64.deb
+```
+
+**Install script (apt, pacman, dnf, zypper), run from a clone of this repository:**
+
+```bash
+./scripts/install.sh --check         # report what is missing
+./scripts/install.sh --install-deps  # install dependencies and the runtime
+./scripts/install.sh --uninstall     # remove
+```
+
+</details>
+
+## Getting started
+
+1. Extract your server’s client to a folder, so that `Media.pk2` and `Data.pk2` are on disk.
+2. Open **Silkroad Linux Runtime** from your application menu.
+3. Click **Select .exe** on the bottom bar and pick `Silkroad.exe`, `sro_client.exe` or the server’s `Setup.exe`.
+4. Press **Start**.
+
+> [!NOTE]
+> The first launch downloads a patched Wine build (about 340 MB) and DXVK, so it takes a while. Later launches reuse them.
+
+## Command line
+
+The launcher is optional. `sro-runtime` can start a client directly:
+
+```bash
+sro-runtime /path/to/Silkroad.exe              # launch
+sro-runtime --dry-run /path/to/Silkroad.exe    # show the plan without starting
+sro-runtime --provision                        # download Wine and DXVK only
+sro-runtime --runner system /path/to/Silkroad.exe   # use your own Wine
+```
+
+| Option | Effect |
+| --- | --- |
+| `--fullscreen`, `--windowed` | Display mode |
+| `--virtual-desktop <WxH\|auto>` | Run inside a Wine virtual desktop |
+| `--clientless` | Low-resource mode for bots |
+| `--runner <name\|system\|auto>` | Choose the Wine runner |
+| `--tr-kbd <mode>` | Turkish Q keyboard fix: `auto`, `en-us`, `us-keymap`, `tr-locale`, `off` |
+| `--direct-client` | Start the client through `sro-injector` |
+| `--dll <path>` | Load an extra DLL (implies `--direct-client`) |
+| `--no-splash` | Hide the splash screen |
+
+<details>
+<summary><b>Environment variables</b></summary>
+<br>
+
+| Variable | Effect |
+| --- | --- |
+| `SRO_RUNNER` | Same as `--runner` |
+| `SRO_FULLSCREEN=1` | Force fullscreen |
+| `SRO_VIRTUAL_DESKTOP` | Same as `--virtual-desktop` |
+| `SRO_CLIENTLESS=1` | Same as `--clientless` |
+| `SRO_TR_KEYBOARD_FIX` | Same values as `--tr-kbd` |
+| `SRO_DXVK_PATH` | Use a local DXVK build |
+| `SRO_ENABLE_WINETRICKS=1` | Also install runtime DLLs with winetricks |
+| `RUST_LOG=debug` | Verbose logging |
+
+Runners, DXVK and prefixes live in `~/.local/share/silkroad-linux-runtime/` (or under `$XDG_DATA_HOME`).
+
+</details>
+
+## Compatibility
+
+| Guard | Status | Notes |
+| --- | :---: | --- |
+| KGuardEDGE | ✅ | Wine, DXVK and `sro-injector` |
+| MaxiGuard | ✅ | Character select and in-game 3D verified with `wine-sro-custom` |
+
+Private servers differ, so a given server may still behave differently. Requires x86_64 Linux, a Vulkan-capable GPU and X11 or XWayland.
+
+## Troubleshooting
+
+| Problem | Solution |
+| --- | --- |
+| No window on Wayland | Install XWayland (`xorg-xwayland` on Arch) |
+| Vulkan errors | Install your GPU’s driver (`vulkan-radeon`, `vulkan-intel` or `nvidia-utils`) |
+| File picker does not open | Install `zenity` or `kdialog` |
+| Duplicate or outdated menu entry | Delete `silkroad-linux-runtime.desktop` and `sro-router.desktop` from `~/.local/share/applications/` |
+
+Still stuck? [Open an issue](https://github.com/halillcam/silkroad-linux-runtime/issues) with your distribution, GPU, server name and the output of a run with `RUST_LOG=debug`.
+
+### ACPI tables (MaxiGuard)
+
+MaxiGuard inspects the machine for signs of a virtual machine, so the runtime passes the host's ACPI tables (`APIC`, `DSDT`, `FACP`, `MCFG`) through to Wine. Linux lets only root read them. Until they are copied, the runtime logs `host ACPI tables require elevated read permission` and the launcher shows `ACPI needs sudo bridge`.
+
+Copy them once, then restart the launcher:
+
+```bash
+mkdir -p "$HOME/.local/share/silkroad-linux-runtime/acpi"
+sudo install -m 600 -o "$USER" \
+  /sys/firmware/acpi/tables/{APIC,DSDT,FACP,MCFG} \
+  "$HOME/.local/share/silkroad-linux-runtime/acpi/"
+```
+
+The runtime reuses the copies on later runs and never needs root itself. If `XDG_DATA_HOME` is set, use it instead of `$HOME/.local/share`. Repeat the step after a firmware (BIOS) update or when moving to another machine. The files describe this computer's hardware, so do not share them.
+
+## How it works
+
+```mermaid
+flowchart LR
+    L[sro-launcher] --> R[sro-runtime]
+    E([.exe]) --> O[sro-router]
+    O -->|Silkroad| R
+    O -->|other .exe| W[system wine]
+    R --> S[sro-splash]
+    R --> I[sro-injector.exe]
+    R --> G[Wine + DXVK]
+    I --> G
+```
+
+| Crate | Responsibility |
+| --- | --- |
+| [`sro-launcher`](crates/sro-launcher) | X11 launcher and desktop integration |
+| [`sro-runtime`](crates/sro-runtime) | Wine, DXVK, prefixes and sessions |
+| [`sro-router`](crates/sro-router) | Routes `.exe` files |
+| [`sro-core`](crates/sro-core) | Detection, PE analysis, configuration |
+| [`sro-splash`](crates/sro-splash) | Splash screen |
+| [`sro-injector`](crates/sro-injector) | 32-bit Windows DLL loader |
+
+## Development
+
+You need Rust (via rustup) and MinGW-w64.
+
+```bash
+# Arch
+sudo pacman -S --needed rustup mingw-w64-gcc wine
+
+# Debian / Ubuntu / Mint
+sudo apt install mingw-w64 wine wine32 vulkan-tools
+```
+
+```bash
 rustup target add i686-pc-windows-gnu
-```
 
-Build and test:
-```bash
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo build --release -p sro-launcher -p sro-runtime -p sro-router -p sro-splash
-cargo build -p sro-injector --target i686-pc-windows-gnu
+cargo build --release -p sro-injector --target i686-pc-windows-gnu
 ```
 
-Install desktop launcher shortcut:
-```bash
-./target/release/sro-launcher --install-desktop
-```
+Pull requests are welcome. Please make sure tests and clippy pass. Pushing a `v*` tag that matches `Cargo.toml` runs the [release workflow](.github/workflows/release.yml), which verifies the package on Arch Linux before publishing.
 
-## Roadmap
+## Developers
 
-- **Phase 1 (Done)**: Cargo workspace, `i686-pc-windows-gnu` cross-compile, `tracing`/`thiserror`/`anyhow`, baseline tests.
-- **Phase 2 (Done)**: `.pk2`/bot detector, `sro-router` Wine fallback, XDG desktop/MIME integration.
-- **Phase 3 & 3.5 (Done)**: GPU detection, shared base prefix, DXVK config, runtime provisioner.
-- **Phase 4 (Done)**: Pure Rust X11 Silkroad splash UI + stdin JSON IPC.
-- **Phase 5 (Done)**: 32-bit Win32 `sro-injector`, shared `wineserver` session & bot bridge, CP1254 Turkish font support, MaxiGuard VM & font crash fix.
-- **Phase 6 (Done)**: Native Rust `sro-launcher`, 2-layer PE/DLL & guard/installer analyzer, automated MaxiGuard/font/disk/ACPI/DXVK prefix pipeline.
-- **Phase 7 (Done)**: Universal Linux packaging (`AppImage`, `.deb`, `PKGBUILD`, `.rpm`, `scripts/install.sh`), GitHub Actions CI/CD (`ci.yml`, `release.yml`).
-- **Phase 8 (Planned)**: WPF/.NET server launcher PK2 path compatibility, permanent Turkish Q `ı` -> Inventory fix without host keymap switch, automated verified font fetcher.
+- [DeveloperNatanz](https://github.com/halillcam): lead developer
+- [fr0stb1rd](https://fr0stb1rd.gitlab.io): Arch Linux package and various improvements
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Launcher skin assets by JellyBitz (`crates/sro-launcher/assets/LICENSE-JellyBitz-SilkroadLauncher.txt`, MIT).
+[MIT](LICENSE), by **DeveloperNatanz**. Launcher skin assets come from JellyBitz/SilkroadLauncher ([MIT](crates/sro-launcher/assets/LICENSE-JellyBitz-SilkroadLauncher.txt)).
 
----
-
-## Türkçe
-
-Linux (Debian, Ubuntu, Linux Mint, Arch, Manjaro, Fedora, openSUSE) için saf Rust Silkroad Online uyumluluk katmanı ve yerel launcher (`v1.0.0`).
-
-### Öne Çıkanlar
-
-- **Guard uyumluluğu**: **KGuardEDGE** ve **MaxiGuard** doğrulandı. MaxiGuard için özel yamalı `wine-sro-custom` (disk/ACPI uyumu) + DXVK ilk açılışta otomatik indirilir (`~/.local/share/silkroad-linux-runtime/runners/wine-sro-custom`).
-- **Yerel Silkroad Launcher (`sro-launcher`)**: Saf Rust X11 arayüz (~13.9 MB RAM), `Option`, `Select .exe`, sunucu seçimi, mor yükleme çubuğu; oyun başlayınca otomatik kapanır.
-- **Kapsam izolasyonu**: Yalnız Silkroad (`.pk2`) istemcilerini ve botları (`mBot`, `phBot`, `sBot`) yakalar; diğer `.exe` dosyalarını sistem `wine` ikilisine bırakır.
-- **Evrensel GPU ve DXVK**: NVIDIA/AMD/Intel otomatik algılar, hibrit sistemde dGPU seçer, `dxvk.conf` otomatik üretir.
-- **Bot köprüsü ve 32-bit injector**: Çoklu istemci ve botlar aynı `WINEPREFIX` ve `wineserver` oturumunu paylaşır; 32-bit `sro-injector.exe` Guard DLL yükler.
-
-### Kurulum
-
-**AppImage (tüm dağıtımlar — önerilen)**:
-[GitHub Releases](https://github.com/halillcam/silkroad-linux-runtime/releases) sayfasından `SilkroadLinuxRuntime-x86_64.AppImage` indir:
-```bash
-chmod +x SilkroadLinuxRuntime-x86_64.AppImage
-./SilkroadLinuxRuntime-x86_64.AppImage
-```
-
-**Evrensel kurulum betiği (`apt`, `pacman`, `dnf`, `zypper`)**:
-```bash
-./scripts/install.sh --check
-./scripts/install.sh --install-deps
-./scripts/install.sh --uninstall
-```
-- Eksik `wine`, `wine32`, 32-bit Vulkan, `vulkan-tools` ve `zenity` paketlerini kurar.
-- İkilileri `~/.local/bin` (veya `--system` ile `/usr/local/bin`) altına kurar; uygulama menüsü ve masaüstü kısayolunu ekler.
-
-**Dağıtım paketleri**:
-- Debian/Ubuntu/Mint: `sudo apt install ./silkroad-linux-runtime_1.0.0_amd64.deb`
-- Arch Linux / AUR: `packaging/arch/PKGBUILD`
-- Fedora / RPM: `packaging/rpm/sro-linux-runtime.spec`
-
-### Private Server Nasıl Açılır?
-
-```text
-[1. Private server indir (.rar / .zip / .7z)]
-                     |
-                     v
-[2. Arşivi klasöre çıkart (Media.pk2, Data.pk2, Silkroad.exe görünsün)]
-    (Setup.exe ise doğrudan seçebilirsin)
-                     |
-                     v
-[3. Masaüstünden / Menüden "Silkroad Linux Runtime" aç]
-                     |
-                     v
-[4. "Select .exe" -> Silkroad.exe / sro_client.exe / Setup.exe seç]
-                     |
-                     v
-[5. "Start" bas]
-    |-- İlk açılışta `wine-sro-custom` (MaxiGuard) + DXVK otomatik iner
-    |-- Sunucu prefix, fontlar, ACPI ve dxvk.conf hazırlanır
-    '-- Oyun açılır, launcher otomatik kapanır (0 MB RAM)
-```
+This is an unofficial community project, not affiliated with or endorsed by Joymax. Silkroad Online and its artwork belong to their respective owners.

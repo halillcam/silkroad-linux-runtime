@@ -120,6 +120,12 @@ pub fn is_ephemeral_appimage_mount(path: &Path, env: &BTreeMap<String, String>) 
     !has_appimage && path.to_string_lossy().starts_with("/tmp/.mount_")
 }
 
+/// Returns true if `path` belongs to a distro package (pacman, apt, dnf). Those packages ship
+/// their own menu entry, so a per-user copy would shadow it and outlive an uninstall.
+pub fn is_packaged_install(path: &Path) -> bool {
+    path.starts_with("/usr/bin")
+}
+
 /// Installs the PNG icon into hicolor theme, registers the application menu `.desktop` file,
 /// and creates a clickable desktop shortcut in `$XDG_DESKTOP_DIR` if present.
 pub fn install_desktop_integration(
@@ -275,5 +281,12 @@ mod tests {
         assert!(is_ephemeral_appimage_mount(mount, &BTreeMap::new()));
 
         let _ = fs::remove_file(&fake_appimage);
+    }
+
+    #[test]
+    fn only_distro_package_paths_count_as_packaged() {
+        assert!(is_packaged_install(Path::new("/usr/bin/sro-launcher")));
+        assert!(!is_packaged_install(Path::new("/usr/local/bin/sro-launcher")));
+        assert!(!is_packaged_install(Path::new("/home/u/.local/bin/sro-launcher")));
     }
 }
