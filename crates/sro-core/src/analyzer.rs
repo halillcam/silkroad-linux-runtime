@@ -248,6 +248,7 @@ pub struct CompatProfile {
     pub needs_cp1254: bool,
     pub needs_dxvk_gpl: bool,
     pub needs_sync: bool,
+    pub needs_dotnet48: bool,
     pub safe_full_compat: bool,
     pub recommended_overrides: Vec<String>,
 }
@@ -358,9 +359,13 @@ pub fn analyze_target(target: &Path) -> AnalysisReport {
     let mut guards = Vec::new();
     let mut packers = Vec::new();
     let mut max_entropy_x100: u16 = 0;
+    let mut needs_dotnet48 = false;
 
     if let Some(target_mod) = inspect_pe_module(target) {
         target_arch = target_mod.arch;
+        if detect_dotnet_wpf_signature(target, &target_mod.imported_dlls) {
+            needs_dotnet48 = true;
+        }
         collect_module_signals(
             &target_mod,
             false,
@@ -378,6 +383,9 @@ pub fn analyze_target(target: &Path) -> AnalysisReport {
     for (_, dll_path) in &sibling_dlls {
         if let Some(dll_mod) = inspect_pe_module(dll_path) {
             scanned_dll_count += 1;
+            if !needs_dotnet48 && detect_dotnet_wpf_signature(dll_path, &dll_mod.imported_dlls) {
+                needs_dotnet48 = true;
+            }
             collect_module_signals(
                 &dll_mod,
                 true,
@@ -389,6 +397,20 @@ pub fn analyze_target(target: &Path) -> AnalysisReport {
                 &mut packers,
                 &mut max_entropy_x100,
             );
+        }
+    }
+
+    if !needs_dotnet48 && has_pk2 {
+        for (_, exe_path) in &sibling_exes {
+            if exe_path == target {
+                continue;
+            }
+            if let Some(exe_mod) = inspect_pe_module(exe_path) {
+                if detect_dotnet_wpf_signature(exe_path, &exe_mod.imported_dlls) {
+                    needs_dotnet48 = true;
+                    break;
+                }
+            }
         }
     }
 
@@ -411,7 +433,7 @@ pub fn analyze_target(target: &Path) -> AnalysisReport {
     let has_packer = !packers.is_empty();
     let has_guard = !guards.is_empty();
     let needs_anti_vm = !anti_vm_set.is_empty() || has_guard || has_packer;
-    let needs_core_fonts = !font_set.is_empty() || has_guard || has_pk2 || has_packer;
+    let needs_core_fonts = !font_set.is_empty() || has_guard || has_pk2 || has_packer || needs_dotnet48;
     let safe_full_compat = has_packer;
 
     let profile = CompatProfile {
@@ -423,6 +445,7 @@ pub fn analyze_target(target: &Path) -> AnalysisReport {
             || dx_vc_set.iter().any(|d| d.starts_with("d3d"))
             || safe_full_compat,
         needs_sync: has_pk2 || has_guard || safe_full_compat,
+        needs_dotnet48,
         safe_full_compat,
         recommended_overrides: overrides_set.into_iter().collect(),
     };
@@ -736,6 +759,60 @@ fn read_data_dir(
     let rva = read_u32_le(opt, off)?;
     let size = read_u32_le(opt, off + 4)?;
     (rva != 0 && size != 0).then_some((rva, size))
+}
+
+const DOTNET_WPF_SIGNATURES: &[&[u8]] = &[
+    b".NETFramework,Version=v4.",
+    b"PresentationFramework",
+    b"SRO.PK2API",
+    b"TheArtOfDev.HtmlRenderer.WPF",
+];
+
+/// Detects `.NET Framework 4.x / WPF` executables or assemblies that require native `dotnet48`
+/// instead of Wine Mono.
+fn detect_dotnet_wpf_signature(path: &Path, imported_dlls: &[String]) -> bool {
+    let imports_mscoree = imported_dlls
+        .iter()
+        .any(|dll| dll.eq_ignore_ascii_case("mscoree.dll"));
+    if !imports_mscoree {
+        return false;
+    }
+
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    let len = meta.len();
+    if len == 0 {
+        return false;
+    }
+
+    let head_len = len.min(512 * 1024) as usize;
+    if let Some(head) = read_bytes(&mut file, len, 0, head_len) {
+        if DOTNET_WPF_SIGNATURES
+            .iter()
+            .any(|sig| head.windows(sig.len()).any(|w| w == *sig))
+        {
+            return true;
+        }
+    }
+
+    if len > 512 * 1024 {
+        let tail_len = (len - 512 * 1024).min(512 * 1024) as usize;
+        let tail_off = len - tail_len as u64;
+        if let Some(tail) = read_bytes(&mut file, len, tail_off, tail_len) {
+            if DOTNET_WPF_SIGNATURES
+                .iter()
+                .any(|sig| tail.windows(sig.len()).any(|w| w == *sig))
+            {
+                return true;
+            }
+        }
+    }
+
+    false
 }
 
 fn read_import_table(
@@ -1251,5 +1328,43 @@ mod tests {
         assert_eq!(missing[1].dll_name, "VCRUNTIME140_1.dll");
         assert!(missing[1].hint.unwrap().contains("vcrun2022"));
         assert_eq!(missing[2].dll_name, "WebView2Loader.dll");
+    }
+
+    #[test]
+    fn detects_dotnet48_wpf_launcher_and_leaves_native_clients_untouched() {
+        let dir = create_temp_dir("dotnet_wpf");
+        fs::write(dir.join("Media.pk2"), b"pk2").unwrap();
+
+        let wpf_bytes = build_pe32_with_imports(
+            false,
+            b".text\0\0\0",
+            &[("mscoree.dll", &["_CorExeMain"])],
+            b"\0.NETFramework,Version=v4.7.2\0PresentationFramework\0",
+        );
+        let wpf_exe = dir.join("Silkroad.exe");
+        fs::write(&wpf_exe, &wpf_bytes).unwrap();
+
+        let report = analyze_target(&wpf_exe);
+        assert!(report.profile.needs_dotnet48);
+        assert!(report.profile.needs_core_fonts);
+
+        let native_dir = create_temp_dir("native_only");
+        fs::write(native_dir.join("Media.pk2"), b"pk2").unwrap();
+        let native_exe = native_dir.join("sro_client.exe");
+        fs::write(
+            &native_exe,
+            build_pe32_with_imports(
+                false,
+                b".text\0\0\0",
+                &[("d3d9.dll", &["Direct3DCreate9"])],
+                b"native",
+            ),
+        )
+        .unwrap();
+        let native_report = analyze_target(&native_exe);
+        assert!(!native_report.profile.needs_dotnet48);
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&native_dir);
     }
 }

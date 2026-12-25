@@ -301,6 +301,7 @@ mod tests {
                     needs_cp1254: true,
                     needs_dxvk_gpl: true,
                     needs_sync: true,
+                    needs_dotnet48: false,
                     safe_full_compat: true,
                     recommended_overrides: vec!["d3dx9_43".into()],
                 },

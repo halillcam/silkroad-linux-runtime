@@ -1,5 +1,5 @@
 Name:           silkroad-linux-runtime
-Version:        1.0.2
+Version:        1.0.3
 Release:        1%{?dist}
 Summary:        Plug-and-play Silkroad Online compatibility layer and native launcher for Linux
 

@@ -30,6 +30,7 @@ pub struct DxvkConfig {
     pub dxvk_allow_fse: bool,
     pub d3d9_defer_surface_creation: bool,
     pub d3d9_count_losable_resources: bool,
+    pub d3d9_evict_managed_on_unlock: bool,
     pub d3d9_max_frame_latency: u32,
     pub d3d9_present_interval: i32,
     pub d3d9_num_back_buffers: u32,
@@ -53,6 +54,7 @@ impl DxvkConfig {
             dxvk_allow_fse: false,
             d3d9_defer_surface_creation: true,
             d3d9_count_losable_resources: false,
+            d3d9_evict_managed_on_unlock: true,
             d3d9_max_frame_latency: 1,
             d3d9_present_interval: 0,
             d3d9_num_back_buffers: 3,
@@ -83,6 +85,11 @@ impl DxvkConfig {
         } else {
             "False"
         };
+        let evict_managed = if self.d3d9_evict_managed_on_unlock {
+            "True"
+        } else {
+            "False"
+        };
         let force_windowed = if self.d3d9_force_windowed {
             "True"
         } else {
@@ -98,6 +105,7 @@ impl DxvkConfig {
              dxvk.allowFse = {allow_fse}\n\
              d3d9.deferSurfaceCreation = {defer}\n\
              d3d9.countLosableResources = {losable}\n\
+             d3d9.evictManagedOnUnlock = {evict_managed}\n\
              d3d9.maxFrameLatency = {}\n\
              d3d9.presentInterval = {}\n\
              d3d9.numBackBuffers = {}\n\
@@ -341,6 +349,7 @@ mod tests {
         assert!(text.contains("dxvk.allowFse = False"));
         assert!(text.contains("d3d9.deferSurfaceCreation = True"));
         assert!(text.contains("d3d9.countLosableResources = False"));
+        assert!(text.contains("d3d9.evictManagedOnUnlock = True"));
         assert!(text.contains("d3d9.maxFrameLatency = 1"));
         assert!(text.contains("d3d9.presentInterval = 0"));
         assert!(text.contains("d3d9.numBackBuffers = 3"));

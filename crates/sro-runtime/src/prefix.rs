@@ -298,6 +298,7 @@ pub fn prepare_prefixes_with_progress(
     let needs_cleartype = analysis.is_none_or(|a| a.profile.needs_cleartype || a.profile.safe_full_compat);
     let needs_anti_vm = analysis.is_none_or(|a| a.profile.needs_anti_vm || a.profile.safe_full_compat);
     let needs_cp1254 = analysis.is_none_or(|a| a.profile.needs_cp1254 || a.profile.safe_full_compat);
+    let needs_dotnet48 = analysis.is_some_and(|a| a.profile.needs_dotnet48);
 
     reporter.report(&ProvisionProgress {
         component: ProvisionComponent::Fonts,
@@ -322,6 +323,12 @@ pub fn prepare_prefixes_with_progress(
 
     let server_prefix_created =
         ensure_server_prefix_from_base(&layout.base_prefix, &layout.server_prefix)?;
+    if allow_wine_tools
+        && needs_dotnet48
+        && ensure_server_dotnet48(&layout.server_prefix, wine_bin, env, reporter)?
+    {
+        winetricks_applied.push("dotnet48".to_string());
+    }
     let server_fonts_dir = layout.server_prefix.join("drive_c/windows/Fonts");
     if server_fonts_dir.is_dir() && !is_symlink(&server_fonts_dir) {
         if needs_core_fonts {
@@ -596,6 +603,112 @@ fn install_missing_winetricks(
         meta.insert("winetricks_packages".to_string(), installed.join(","));
     }
     newly_applied
+}
+
+const DOTNET48_MARKER_FILE: &str = ".sro-dotnet48.done";
+
+/// Returns true if `.NET Framework 4.8` has already been installed in `server_prefix`.
+pub fn is_server_dotnet48_installed(server_prefix: &Path) -> bool {
+    if server_prefix.join(DOTNET48_MARKER_FILE).is_file() {
+        return true;
+    }
+    fs::read_to_string(server_prefix.join("winetricks.log"))
+        .map(|log| log.lines().any(|line| line.trim() == "dotnet48"))
+        .unwrap_or(false)
+}
+
+/// Replaces a shared `drive_c/windows/Microsoft.NET` symlink in `server_prefix` with a real
+/// per-server directory so isolated `.NET` installation never mutates `base-prefix`.
+pub fn isolate_server_dotnet_dir(server_prefix: &Path) -> Result<bool, RuntimeError> {
+    let dotnet_dir = server_prefix.join("drive_c/windows/Microsoft.NET");
+    if is_symlink(&dotnet_dir) {
+        fs::remove_file(&dotnet_dir)?;
+        fs::create_dir_all(&dotnet_dir)?;
+        return Ok(true);
+    }
+    if !dotnet_dir.exists() {
+        fs::create_dir_all(&dotnet_dir)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn ensure_server_dotnet48(
+    server_prefix: &Path,
+    wine_bin: Option<&Path>,
+    env: &BTreeMap<String, String>,
+    reporter: &mut dyn ProgressReporter,
+) -> Result<bool, RuntimeError> {
+    if is_server_dotnet48_installed(server_prefix) {
+        return Ok(false);
+    }
+
+    let isolated = isolate_server_dotnet_dir(server_prefix)?;
+    if isolated {
+        info!(
+            prefix = %server_prefix.display(),
+            "isolated per-server drive_c/windows/Microsoft.NET directory for dotnet48"
+        );
+    }
+
+    let Some(winetricks) = resolve_binary("winetricks", env) else {
+        warn!(
+            prefix = %server_prefix.display(),
+            "WPF/.NET 4.x target detected, but winetricks not found in PATH; skipping dotnet48"
+        );
+        return Ok(false);
+    };
+
+    reporter.report(&ProvisionProgress {
+        component: ProvisionComponent::Registry,
+        stage: ProvisionStage::Extracting,
+        percent: Some(66),
+        downloaded_bytes: 0,
+        total_bytes: None,
+        message: "Installing isolated .NET Framework 4.8 (dotnet48) for WPF launcher..."
+            .to_string(),
+    });
+
+    let mut cmd = Command::new(&winetricks);
+    cmd.args(["-q", "dotnet48"])
+        .env("WINEPREFIX", server_prefix)
+        .env("WINEDEBUG", "-all");
+    if let Some(wine) = wine_bin {
+        cmd.env("WINE", wine);
+        if let Some(wineserver) = wine.parent().map(|dir| dir.join("wineserver")) {
+            if wineserver.is_file() {
+                cmd.env("WINESERVER", wineserver);
+            }
+        }
+    }
+
+    info!(
+        prefix = %server_prefix.display(),
+        winetricks = %winetricks.display(),
+        "installing isolated dotnet48 via winetricks"
+    );
+    match cmd.status() {
+        Ok(status) if status.success() => {
+            let _ = fs::write(server_prefix.join(DOTNET48_MARKER_FILE), "dotnet48\n");
+            Ok(true)
+        }
+        Ok(status) => {
+            warn!(
+                prefix = %server_prefix.display(),
+                status = %status,
+                "winetricks dotnet48 failed; continuing"
+            );
+            Ok(false)
+        }
+        Err(err) => {
+            warn!(
+                prefix = %server_prefix.display(),
+                error = %err,
+                "failed to invoke winetricks for dotnet48; continuing"
+            );
+            Ok(false)
+        }
+    }
 }
 
 /// Builds an isolated per-server Wine prefix sharing immutable files from `base_prefix`.
@@ -1732,6 +1845,33 @@ eDP-1 connected primary 1920x1080+0+0\n\
         assert!(text.contains("\"OEMCP\"=\"857\""));
         assert!(text.contains("\"MACCP\"=\"10081\""));
         assert!(!apply_turkish_codepage_to_system_reg(&sys_reg).unwrap());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn isolates_server_dotnet_directory_without_touching_base_prefix() {
+        let root = create_temp_dir("dotnet_isolate");
+        let base = root.join("base-prefix");
+        let server = root.join("server-prefix");
+        let base_dotnet = base.join("drive_c/windows/Microsoft.NET");
+        fs::create_dir_all(&base_dotnet).unwrap();
+        fs::write(base_dotnet.join("base-marker.txt"), b"immutable").unwrap();
+        fs::create_dir_all(server.join("drive_c/windows")).unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&base_dotnet, server.join("drive_c/windows/Microsoft.NET"))
+            .unwrap();
+
+        assert!(!is_server_dotnet48_installed(&server));
+        assert!(isolate_server_dotnet_dir(&server).unwrap());
+        assert!(!is_symlink(&server.join("drive_c/windows/Microsoft.NET")));
+        assert!(server.join("drive_c/windows/Microsoft.NET").is_dir());
+        assert!(base_dotnet.join("base-marker.txt").is_file());
+        assert!(!isolate_server_dotnet_dir(&server).unwrap());
+
+        fs::write(server.join("winetricks.log"), "corefonts\ndotnet48\n").unwrap();
+        assert!(is_server_dotnet48_installed(&server));
 
         let _ = fs::remove_dir_all(&root);
     }

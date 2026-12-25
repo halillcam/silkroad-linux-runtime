@@ -203,7 +203,7 @@ checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
 name = "sro-core"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "thiserror",
  "tracing",
@@ -212,7 +212,7 @@ dependencies = [
 
 [[package]]
 name = "sro-injector"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "sro-core",
@@ -222,7 +222,7 @@ dependencies = [
 
 [[package]]
 name = "sro-launcher"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "png",
@@ -234,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "sro-router"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "sro-core",
@@ -244,7 +244,7 @@ dependencies = [
 
 [[package]]
 name = "sro-runtime"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "sro-core",
@@ -254,7 +254,7 @@ dependencies = [
 
 [[package]]
 name = "sro-splash"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "sro-core",

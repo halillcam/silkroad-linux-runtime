@@ -603,6 +603,12 @@ fn index_ttf_files(dir: &Path, depth_remaining: usize, out: &mut BTreeMap<String
     }
 }
 
+/// Additional font registry aliases required by WPF/.NET HTML renderers.
+pub const WPF_FONT_REG_ALIASES: &[(&str, &str)] = &[
+    ("Verdana (TrueType)", "arial.ttf"),
+    ("Calibri (TrueType)", "segoeui.ttf"),
+];
+
 /// Registers every present core `.ttf` slot using bare filenames inside `system.reg`
 /// (`HKLM\Software\Microsoft\Windows NT\CurrentVersion\Fonts`).
 pub fn apply_core_fonts_to_system_reg(
@@ -613,11 +619,16 @@ pub fn apply_core_fonts_to_system_reg(
         fs::create_dir_all(parent)?;
     }
 
-    let entries: Vec<(&str, &str)> = CORE_FONT_SLOTS
+    let mut entries: Vec<(&str, &str)> = CORE_FONT_SLOTS
         .iter()
         .filter(|slot| fonts_dir.join(slot.file_name).exists())
         .map(|slot| (slot.reg_name, slot.file_name))
         .collect();
+    for &(reg_name, file_name) in WPF_FONT_REG_ALIASES {
+        if fonts_dir.join(file_name).exists() {
+            entries.push((reg_name, file_name));
+        }
+    }
     if entries.is_empty() {
         return Ok(false);
     }
@@ -875,6 +886,8 @@ NAME=\"nvme0n1\" VENDOR=\"\" MODEL=\"KINGSTON SNV2S1000G\" TRAN=\"nvme\" SIZE=\"
         let reg = fs::read_to_string(&sys_reg).unwrap();
         assert!(reg.contains("\"Arial (TrueType)\"=\"arial.ttf\""));
         assert!(reg.contains("\"Segoe UI (TrueType)\"=\"segoeui.ttf\""));
+        assert!(reg.contains("\"Verdana (TrueType)\"=\"arial.ttf\""));
+        assert!(reg.contains("\"Calibri (TrueType)\"=\"segoeui.ttf\""));
         assert!(reg.contains("\"Georgia (TrueType)\"=\"georgia.ttf\""));
         assert!(!apply_core_fonts_to_system_reg(&sys_reg, &dst).unwrap());
 
